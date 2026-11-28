@@ -47,9 +47,12 @@ export function validateLoanDates(
     return "Dates must be real dates in YYYY-MM-DD format.";
   }
   if (startDate > endDate) return "Start date must be on or before the end date.";
-  // "today" is UTC. Allow one day of slack so someone west of UTC can still
-  // pick their own local "today" late in the evening.
+  // "today" is UTC. Allow one day of slack on the start so someone west of UTC
+  // can still pick their own local "today" late in the evening.
   if (startDate < addDays(today, -1)) return "Start date can't be in the past.";
+  // No slack on the end: a loan that ended before (UTC) today would be overdue
+  // the moment it was approved.
+  if (endDate < today) return "End date can't be in the past (dates follow UTC).";
   if (loanLengthInDays(startDate, endDate) > MAX_LOAN_DAYS) {
     return `Loans can be at most ${MAX_LOAN_DAYS} days.`;
   }
@@ -88,15 +91,19 @@ export function canTransition(from: LoanStatus, to: LoanStatus): boolean {
 }
 
 /**
- * A pending request whose start date has already passed (same one-day slack as
- * `validateLoanDates`). Approving it would create a loan that is overdue, or
- * nearly so, the moment it starts, so the server refuses and the UI labels it.
+ * A pending request that `validateLoanDates` would no longer accept: its start
+ * is before yesterday (same one-day slack) or its end is before today.
+ * Approving it would create a loan that is overdue, or nearly so, the moment
+ * it starts, so the server refuses and the UI labels it.
  */
 export function isExpiredRequest(
-  loan: { status: LoanStatus; startDate: string },
+  loan: { status: LoanStatus; startDate: string; endDate: string },
   today: string,
 ): boolean {
-  return loan.status === "pending" && loan.startDate < addDays(today, -1);
+  return (
+    loan.status === "pending" &&
+    (loan.startDate < addDays(today, -1) || loan.endDate < today)
+  );
 }
 
 /** An approved loan whose end date has passed and that hasn't been returned. */

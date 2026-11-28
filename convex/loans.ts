@@ -107,7 +107,7 @@ export const cancel = mutation({
 
 /**
  * Lender approves a request. Rejected if:
- *   - the start date has passed (the request sat pending too long),
+ *   - its dates have passed (the request sat pending too long),
  *   - the tool is still out on an overdue loan,
  *   - the dates overlap a loan that's already approved.
  * Convex mutations are serializable transactions, so two approvals racing for
@@ -125,7 +125,7 @@ export const approve = mutation({
     const today = toDateString(Date.now());
     if (isExpiredRequest(loan, today)) {
       throw new ConvexError(
-        "This request's start date has passed. Decline it; the borrower can ask again with new dates.",
+        "This request's dates have passed. Decline it; the borrower can ask again with new dates.",
       );
     }
     if (await findOverdueLoan(ctx, loan.toolId, today)) {

@@ -4,7 +4,7 @@ import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { ActionButton, LoanCard, type LoanRow } from "@/components/LoanCard";
 import { SignedInGate } from "@/components/SignedInGate";
-import { localToday } from "@/lib/ui";
+import { utcToday } from "@/lib/ui";
 import { useRunWithError } from "@/lib/useRunWithError";
 
 export default function RequestsPage() {
@@ -17,7 +17,7 @@ export default function RequestsPage() {
 
 function Requests() {
   const loans = useQuery(api.loans.myRequests);
-  const today = localToday();
+  const today = utcToday(); // the server's "today", so badges match its rules
 
   return (
     <div className="space-y-6">

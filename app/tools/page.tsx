@@ -6,7 +6,7 @@ import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import { Pill, TrustedBadge } from "@/components/Badges";
 import { SignedInGate } from "@/components/SignedInGate";
-import { CATEGORIES, CATEGORY_LABELS, CONDITION_LABELS, localToday, type Category } from "@/lib/ui";
+import { CATEGORIES, CATEGORY_LABELS, CONDITION_LABELS, localToday, utcToday, type Category } from "@/lib/ui";
 import { useRunWithError } from "@/lib/useRunWithError";
 
 type ToolRow = FunctionReturnType<typeof api.tools.list>[number];
@@ -21,7 +21,7 @@ export default function BrowsePage() {
 
 function Browse() {
   const [category, setCategory] = useState<Category | "">("");
-  const today = localToday();
+  const today = utcToday(); // the server's "today", so "overdue" matches its rules
   const tools = useQuery(api.tools.list, {
     today,
     ...(category ? { category } : {}),
@@ -52,7 +52,7 @@ function Browse() {
       ) : (
         <ul className="grid gap-4 md:grid-cols-2">
           {tools.map((tool) => (
-            <ToolCard key={tool._id} tool={tool} today={today} />
+            <ToolCard key={tool._id} tool={tool} />
           ))}
         </ul>
       )}
@@ -60,7 +60,7 @@ function Browse() {
   );
 }
 
-function ToolCard({ tool, today }: { tool: ToolRow; today: string }) {
+function ToolCard({ tool }: { tool: ToolRow }) {
   return (
     <li className="space-y-3 rounded-lg border border-stone-200 bg-white p-4">
       <div className="flex items-start justify-between gap-2">
@@ -103,17 +103,23 @@ function ToolCard({ tool, today }: { tool: ToolRow; today: string }) {
             Can be requested again once it&apos;s returned.
           </p>
         ) : (
-          <RequestForm toolId={tool._id} today={today} />
+          <RequestForm toolId={tool._id} />
         ))}
     </li>
   );
 }
 
-function RequestForm({ toolId, today }: { toolId: ToolRow["_id"]; today: string }) {
+const later = (a: string, b: string) => (a > b ? a : b);
+
+function RequestForm({ toolId }: { toolId: ToolRow["_id"] }) {
   const request = useMutation(api.loans.request);
   const { error, busy, run } = useRunWithError();
-  const [startDate, setStartDate] = useState(today);
-  const [endDate, setEndDate] = useState(today);
+  // Same limits as validateLoanDates: the start may be the user's own "today"
+  // (the server allows one day of slack), but the end can't be before UTC today.
+  const localDay = localToday();
+  const serverDay = utcToday();
+  const [startDate, setStartDate] = useState(localDay);
+  const [endDate, setEndDate] = useState(later(localDay, serverDay));
   const [sent, setSent] = useState(false);
 
   async function onSubmit(e: React.FormEvent) {
@@ -134,7 +140,7 @@ function RequestForm({ toolId, today }: { toolId: ToolRow["_id"]; today: string 
           <input
             type="date"
             required
-            min={today}
+            min={localDay}
             value={startDate}
             onChange={(e) => setStartDate(e.target.value)}
             className="rounded-md border border-stone-300 px-2 py-1"
@@ -145,7 +151,7 @@ function RequestForm({ toolId, today }: { toolId: ToolRow["_id"]; today: string 
           <input
             type="date"
             required
-            min={startDate}
+            min={later(startDate, serverDay)}
             value={endDate}
             onChange={(e) => setEndDate(e.target.value)}
             className="rounded-md border border-stone-300 px-2 py-1"

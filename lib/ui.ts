@@ -1,5 +1,6 @@
 import { ConvexError } from "convex/values";
 import type { Doc } from "@/convex/_generated/dataModel";
+import { toDateString } from "@/convex/lib/loanRules";
 
 // Small UI helpers shared by the pages. No business rules here: those live in
 // convex/lib and run on the server.
@@ -27,7 +28,19 @@ export const CONDITION_LABELS: Record<Condition, string> = {
 export const CATEGORIES = Object.keys(CATEGORY_LABELS) as Category[];
 export const CONDITIONS = Object.keys(CONDITION_LABELS) as Condition[];
 
-/** Today in the user's own timezone, as "YYYY-MM-DD" (same format as loan dates). */
+/**
+ * Today in UTC, as "YYYY-MM-DD": the "today" the server's rules use. Use it for
+ * anything that mirrors a server rule (overdue, expired, still out), so the UI
+ * never shows a button or badge the server disagrees with.
+ */
+export function utcToday(): string {
+  return toDateString(Date.now());
+}
+
+/**
+ * Today in the user's own timezone. Only for date-picker defaults, so a user
+ * sees their own calendar day; never for a rule check (use `utcToday`).
+ */
 export function localToday(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");

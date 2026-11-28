@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { api } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 import schema from "./schema";
 import { addDays, toDateString } from "./lib/loanRules";
 
@@ -75,6 +75,30 @@ describe("signing in", () => {
       expect((fn as unknown as { isInternal?: boolean }).isInternal).toBe(true);
       expect((fn as unknown as { isPublic?: boolean }).isPublic).toBeUndefined();
     }
+  });
+
+  test("setRole (CLI only) needs one exact email match", async () => {
+    const { t, bob } = await setup();
+    const setRole = (email: string) => t.mutation(internal.users.setRole, { email, role: "admin" });
+
+    await expect(setRole("   ")).rejects.toThrow("Email is required.");
+    await expect(setRole("nobody@example.test")).rejects.toThrow("No user with email");
+
+    // Two accounts sharing an email: refuse to guess which one.
+    await t.run(async (ctx) => {
+      await ctx.db.insert("users", {
+        tokenIdentifier: "x|bob2",
+        name: "Bob again",
+        email: "bob@example.test",
+        role: "user",
+        isTrustedLender: false,
+      });
+    });
+    await expect(setRole("bob@example.test")).rejects.toThrow("More than one user");
+
+    // Spaces around a pasted email are ignored.
+    await expect(setRole("  alice@example.test ")).resolves.toBe("Alice is now admin");
+    expect((await bob.query(api.users.me, {}))?.role).toBe("user");
   });
 
   test("setTrustedLender is admin-only", async () => {
@@ -218,12 +242,24 @@ describe("time passing", () => {
     await alice.mutation(api.loans.approve, { loanId: second });
   });
 
-  test("a pending request whose start date has passed can't be approved, only declined", async () => {
+  test("a pending request whose dates have passed can't be approved, only declined", async () => {
     const { t, alice, bob, toolId, days } = await setup();
     const loanId = await bob.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(3) });
     await t.run((ctx) => ctx.db.patch("loans", loanId, { startDate: days(-27), endDate: days(-25) }));
 
-    await expect(alice.mutation(api.loans.approve, { loanId })).rejects.toThrow("start date has passed");
+    await expect(alice.mutation(api.loans.approve, { loanId })).rejects.toThrow("dates have passed");
     await alice.mutation(api.loans.decline, { loanId });
+  });
+
+  test("a request covering only yesterday can't be made or approved (it would be overdue at once)", async () => {
+    const { t, alice, bob, toolId, days } = await setup();
+    await expect(
+      bob.mutation(api.loans.request, { toolId, startDate: days(-1), endDate: days(-1) }),
+    ).rejects.toThrow("End date can't be in the past");
+
+    // Made earlier, then the days went by: start is inside the one-day slack, end is not.
+    const loanId = await bob.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(1) });
+    await t.run((ctx) => ctx.db.patch("loans", loanId, { startDate: days(-1), endDate: days(-1) }));
+    await expect(alice.mutation(api.loans.approve, { loanId })).rejects.toThrow("dates have passed");
   });
 });

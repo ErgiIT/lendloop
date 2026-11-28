@@ -59,6 +59,11 @@ describe("validateLoanDates", () => {
     expect(validateLoanDates(start, addDays(start, MAX_LOAN_DAYS - 1), today)).toBeNull();
     expect(validateLoanDates(start, addDays(start, MAX_LOAN_DAYS), today)).toMatch(/at most/);
   });
+  test("the end date has no slack: a loan can't end before today", () => {
+    // A request covering only yesterday would be overdue the moment it's approved.
+    expect(validateLoanDates("2026-11-27", "2026-11-27", today)).toMatch(/End date/);
+    expect(validateLoanDates("2026-11-27", today, today)).toBeNull();
+  });
   test("garbage dates", () => {
     expect(validateLoanDates("tomorrow", "2026-12-01", today)).toMatch(/real dates/);
   });
@@ -109,12 +114,16 @@ describe("isOverdue", () => {
 describe("isExpiredRequest", () => {
   const today = "2026-11-28";
   test("pending with a start date before yesterday", () => {
-    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-26" }, today)).toBe(true);
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-26", endDate: "2026-11-30" }, today)).toBe(true);
   });
   test("yesterday still counts as current (same one-day slack as new requests)", () => {
-    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-27" }, today)).toBe(false);
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-27", endDate: "2026-11-30" }, today)).toBe(false);
+  });
+  test("a request that ended before today has expired, even inside the start slack", () => {
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-27", endDate: "2026-11-27" }, today)).toBe(true);
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-27", endDate: today }, today)).toBe(false);
   });
   test("only pending requests expire", () => {
-    expect(isExpiredRequest({ status: "approved", startDate: "2026-11-01" }, today)).toBe(false);
+    expect(isExpiredRequest({ status: "approved", startDate: "2026-11-01", endDate: "2026-11-02" }, today)).toBe(false);
   });
 });

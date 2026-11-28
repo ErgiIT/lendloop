@@ -19,6 +19,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import {
+  type ActionCtx,
   env,
   internalAction,
   internalMutation,
@@ -161,46 +162,77 @@ export const send = internalAction({
     recipient: recipientValidator,
     attempt: v.number(),
   },
-  handler: async (ctx, { loanId, event, recipient, attempt }) => {
-    const record = (status: "sent" | "failed", detail: string) =>
-      ctx.runMutation(internal.notifications.recordEvent, {
-        loanId,
-        type: "request_notification", // all notifications about a borrow request
-        status,
-        idempotencyKey: eventIdFor(loanId, event),
-        detail: `${event} -> ${recipient}: ${detail}`,
+  handler: async (ctx, args) => {
+    try {
+      await sendOnce(ctx, args);
+    } catch (error) {
+      // An unexpected crash (a bug, a failed internal call) would otherwise
+      // leave no row at all. Record it so it shows on the card and in the log.
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[notify] ${args.event} for ${args.loanId} crashed: ${message}`);
+      await ctx.runMutation(internal.notifications.recordEvent, {
+        loanId: args.loanId,
+        type: "request_notification",
+        status: "failed",
+        idempotencyKey: eventIdFor(args.loanId, args.event),
+        detail: `${args.event} -> ${args.recipient}: crashed: ${message}`,
       });
-
-    const url = env.N8N_WEBHOOK_URL;
-    const secret = env.LENDLOOP_WEBHOOK_SECRET;
-    if (!url || !secret) {
-      await record("failed", "N8N_WEBHOOK_URL or LENDLOOP_WEBHOOK_SECRET is not set");
-      return;
-    }
-
-    const payload = await ctx.runQuery(internal.notifications.buildPayload, {
-      loanId,
-      event,
-      recipient,
-    });
-    if (!payload) {
-      await record("failed", "loan, tool or user not found");
-      return;
-    }
-
-    const outcome = await postSigned(url, secret, JSON.stringify(payload));
-
-    if (outcome.kind === "sent") {
-      await record("sent", attempt === 1 ? "delivered" : `delivered on attempt ${attempt}`);
-    } else if (outcome.kind === "retryable" && attempt < MAX_ATTEMPTS) {
-      await ctx.scheduler.runAfter(RETRY_DELAYS_MS[attempt - 1], internal.notifications.send, {
-        loanId,
-        event,
-        recipient,
-        attempt: attempt + 1,
-      });
-    } else {
-      await record("failed", `${outcome.detail} after ${attempt} attempt(s)`);
     }
   },
 });
+
+async function sendOnce(
+  ctx: ActionCtx,
+  { loanId, event, recipient, attempt }: {
+    loanId: Id<"loans">;
+    event: LoanEvent;
+    recipient: Recipient;
+    attempt: number;
+  },
+) {
+  const record = (status: "sent" | "failed", detail: string) =>
+    ctx.runMutation(internal.notifications.recordEvent, {
+      loanId,
+      type: "request_notification", // all notifications about a borrow request
+      status,
+      idempotencyKey: eventIdFor(loanId, event),
+      detail: `${event} -> ${recipient}: ${detail}`,
+    });
+
+  const url = env.N8N_WEBHOOK_URL;
+  const secret = env.LENDLOOP_WEBHOOK_SECRET;
+  if (!url || !secret) {
+    await record("failed", "N8N_WEBHOOK_URL or LENDLOOP_WEBHOOK_SECRET is not set");
+    return;
+  }
+
+  const payload = await ctx.runQuery(internal.notifications.buildPayload, {
+    loanId,
+    event,
+    recipient,
+  });
+  if (!payload) {
+    await record("failed", "loan, tool or user not found");
+    return;
+  }
+  if (!payload.recipient.email) {
+    // Clerk accounts without an email (e.g. phone-only) are stored with "".
+    await record("failed", "recipient has no email address");
+    return;
+  }
+
+  const outcome = await postSigned(url, secret, JSON.stringify(payload));
+
+  if (outcome.kind === "sent") {
+    await record("sent", attempt === 1 ? "delivered" : `delivered on attempt ${attempt}`);
+  } else if (outcome.kind === "retryable" && attempt < MAX_ATTEMPTS) {
+    await ctx.scheduler.runAfter(RETRY_DELAYS_MS[attempt - 1], internal.notifications.send, {
+      loanId,
+      event,
+      recipient,
+      attempt: attempt + 1,
+    });
+  } else {
+    await record("failed", `${outcome.detail} after ${attempt} attempt(s)`);
+  }
+}

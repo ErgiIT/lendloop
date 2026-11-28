@@ -61,13 +61,17 @@ export const me = query({
  * Promote/demote a user. Internal = not callable from the browser, only from
  * the Convex dashboard or CLI (which need the deploy key):
  *   npx convex run users:setRole '{"email":"you@example.com","role":"admin"}'
+ * The email must match exactly as Clerk stored it (Clerk lowercases emails);
+ * surrounding spaces from a copy-paste are ignored.
  */
 export const setRole = internalMutation({
   args: { email: v.string(), role: roleValidator },
-  handler: async (ctx, { email, role }) => {
+  handler: async (ctx, args) => {
+    const { role } = args;
+    const email = args.email.trim();
     // Emails aren't guaranteed unique (two Clerk accounts can share one, and
     // users without an email claim are stored with ""), so refuse to guess.
-    if (email.trim() === "") throw new ConvexError("Email is required.");
+    if (email === "") throw new ConvexError("Email is required.");
     const matches = await ctx.db
       .query("users")
       .withIndex("by_email", (q) => q.eq("email", email))

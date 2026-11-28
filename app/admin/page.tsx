@@ -6,7 +6,7 @@ import { api } from "@/convex/_generated/api";
 import { TrustedBadge } from "@/components/Badges";
 import { ActionButton, LoanCard } from "@/components/LoanCard";
 import { SignedInGate } from "@/components/SignedInGate";
-import { CATEGORY_LABELS, localToday } from "@/lib/ui";
+import { CATEGORY_LABELS, utcToday } from "@/lib/ui";
 import { useRunWithError } from "@/lib/useRunWithError";
 
 type AdminUser = FunctionReturnType<typeof api.admin.allUsers>[number];
@@ -30,7 +30,7 @@ function Admin() {
   const users = useQuery(api.admin.allUsers, isAdmin ? {} : "skip");
   const tools = useQuery(api.admin.allTools, isAdmin ? {} : "skip");
   const loans = useQuery(api.admin.allLoans, isAdmin ? {} : "skip");
-  const today = localToday();
+  const today = utcToday(); // the server's "today", so badges match its rules
 
   if (!isAdmin) {
     return <p className="text-stone-600">Admins only.</p>;
