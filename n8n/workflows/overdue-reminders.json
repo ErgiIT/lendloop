@@ -1,0 +1,275 @@
+{
+  "updatedAt": "2026-11-28T06:50:11.272Z",
+  "createdAt": "2026-11-28T06:50:11.272Z",
+  "id": "LendLoopOverdue1",
+  "name": "LendLoop - Overdue reminders",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000001",
+      "name": "Every day at 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000008",
+      "name": "Run now (manual)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000002",
+      "name": "Sign request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Sign the GET exactly like Convex expects: HMAC-SHA256(secret, `${timestamp}.${body}`).\n// A GET has no body, so the signed string is `${timestamp}.`.\n// The HTTP node's retries reuse these headers; 3 tries x 5 s stays well inside\n// Convex's 5-minute window.\nconst crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET; // from n8n/.env, never stored in the workflow\nif (!secret) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\n\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = crypto.createHmac('sha256', secret).update(`${timestamp}.`).digest('hex');\nreturn [{ json: { timestamp, signature } }];\n"
+      }
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000003",
+      "name": "GET overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "url": "={{ $env.LENDLOOP_CONVEX_SITE_URL }}/overdue-loans",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000004",
+      "name": "One item per loan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Convex answers { today, loans: [...] }. One n8n item per loan, each\n// carrying `today` so the write-back uses the same date Convex used.\nconst { today, loans } = $input.first().json;\nconsole.log(`[overdue] ${loans.length} overdue loan(s) for ${today}`);\nreturn loans.map((loan) => ({ json: { ...loan, today } }));\n"
+      }
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000005",
+      "name": "Send reminder (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// MOCK delivery: logs the reminder instead of emailing it.\n// To show the failure path, addresses ending in \".invalid\" are \"rejected by\n// the provider\". The node retries (3 tries), then continues with an error item\n// so ONE bad address doesn't stop the reminders for everyone else.\nconst loan = $json;\nif (loan.borrower.email.endsWith('.invalid')) {\n  throw new Error('mail provider rejected the address');\n}\nconsole.log(\n  `[mock email] overdue:${loan.loanId}:${loan.today} to=${loan.borrower.email} ` +\n  `subject=\"Reminder: please return the ${loan.toolName}\" (${loan.daysOverdue} day(s) overdue)`\n);\nreturn { json: { delivered: true } };\n",
+        "mode": "runOnceForEachItem"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000006",
+      "name": "Sign write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Build and sign the write-back for this loan.\n// `$('One item per loan').item` is the loan this item came from (n8n tracks\n// which input produced which output, even through the error branch).\nconst crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\n\nconst loan = $('One item per loan').item.json;\nconst error = $json.error; // set by \"Send reminder\" when it failed\nconst body = {\n  loanId: loan.loanId,\n  date: loan.today, // idempotency key on the Convex side: overdue:{loanId}:{date}\n  status: error ? 'failed' : 'sent',\n  // No email address here: Convex already knows who the borrower is.\n  detail: error\n    ? `reminder failed: ${String(typeof error === 'string' ? error : error.message || 'unknown error').replace(/ \\[line \\d+\\]$/, '')}`\n    : `reminder sent (${loan.daysOverdue} day(s) overdue)`,\n};\n\n// Sign the exact string we send. The HTTP node posts it as a raw body.\nconst rawBody = JSON.stringify(body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\nreturn { json: { loanId: loan.loanId, status: body.status, rawBody, timestamp, signature } };\n",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "c0ffee00-0004-4000-8000-000000000007",
+      "name": "POST reminder status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_CONVEX_SITE_URL }}/reminder-status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every day at 09:00": {
+      "main": [
+        [
+          {
+            "node": "Sign request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (manual)": {
+      "main": [
+        [
+          {
+            "node": "Sign request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign request": {
+      "main": [
+        [
+          {
+            "node": "GET overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GET overdue loans": {
+      "main": [
+        [
+          {
+            "node": "One item per loan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per loan": {
+      "main": [
+        [
+          {
+            "node": "Send reminder (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign write-back": {
+      "main": [
+        [
+          {
+            "node": "POST reminder status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoopErrors01",
+    "timezone": "Europe/Tirane"
+  },
+  "staticData": {
+    "node:Every day at 09:00": {
+      "recurrenceRules": [
+        null
+      ],
+      "recurrenceRuleSignatures": [
+        null
+      ]
+    }
+  },
+  "meta": null,
+  "nodeGroups": [],
+  "pinData": null,
+  "versionId": "5288b928-da07-4b1b-94b4-31ed55b6fc42",
+  "activeVersionId": "5288b928-da07-4b1b-94b4-31ed55b6fc42",
+  "versionCounter": 4,
+  "triggerCount": 1,
+  "sourceWorkflowId": null,
+  "tags": [],
+  "versionMetadata": {
+    "name": null,
+    "description": null
+  }
+}
