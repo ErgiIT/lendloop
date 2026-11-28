@@ -230,8 +230,9 @@ Every variable is also in `.env.example` / `n8n/.env.example` with a comment.
 
 \* Not secret, but anyone with it can hit the webhook. They still can't forge a signature.
 
-Convex env vars are typed in `convex/convex.config.ts` and set with
-`npx convex env set`. `.env*` files are git-ignored, except the two examples.
+`N8N_WEBHOOK_URL` and `LENDLOOP_WEBHOOK_SECRET` are typed in
+`convex/convex.config.ts`; `CLERK_JWT_ISSUER_DOMAIN` is read by
+`convex/auth.config.ts`. All three are set with `npx convex env set`. `.env*` files are git-ignored, except the two examples.
 
 ---
 
@@ -295,9 +296,12 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
 - **An overdue tool is still out.** An approved loan past its end date blocks the
   tool until the lender marks it returned: the tools page shows "Overdue, still
   out" instead of "Available", and new requests and approvals are refused.
-- **Stale requests expire.** A pending request whose start date has passed can't
-  be approved (it would be overdue the moment it's approved); it shows as
-  "Expired" and the lender can only decline it.
+- **Stale requests expire.** A pending request whose dates have passed (start
+  before yesterday, or end before today) can't be approved (it would be overdue
+  the moment it's approved); it shows as "Expired" and the lender can only
+  decline it. For the same reason a new request can't end before today.
+- **One "today".** Every rule uses the UTC date, and so do the UI's badges and
+  buttons, so the UI never offers something the server refuses.
 
 ---
 
@@ -390,31 +394,35 @@ in per-item mode with "continue on error", and without that setting it re-runs
 
 **Failures are never silent**
 - Every final notification outcome is an `automationEvents` row (`sent` / `failed`
-  plus detail), shown on the loan card.
+  plus detail), shown on the loan card. That includes missing config, a recipient
+  with no email, and an unexpected crash in the send action.
 - Per-loan reminder failures are written back as `failed` and show on the card.
 - Run-level failures (Convex down, bad signature, a bug) fail the execution, which
   triggers the **Error handler**. A failed write-back doesn't stop the others: every
   loan is reported, then the run fails if any write-back failed.
 - Inbound requests n8n rejects (bad signature) get their 401 and then fail the run,
-  so they show up in the Error handler's log too.
+  so they show up in the Error handler's log too. (The tunnel URL is public, so
+  anyone who finds it can add noise to that log, though nothing gets sent.)
 - Known gap: delivery is **at-least-once**. If a reminder is sent but every write-back
-  retry fails, tomorrow's run sends again. An extra email is better than a missed
-  one.
+  retry fails, Convex has no `sent` row for today, so a re-run the same day sends it
+  again; two runs at the same moment can also both send. An extra email is better
+  than a missed one.
 
 ---
 
 ## Testing
 
 ```bash
-npm test          # Vitest: 78 tests, ~0.4 s
+npm test          # Vitest: 89 tests, ~0.4 s
 ```
 
 | File | Covers |
 |---|---|
 | `convex/lib/hmac.test.ts` | sign/verify round trip, tampered body, wrong secret, fresh timestamp on an old signature, stale / future / edge of window, missing headers, bad timestamps, uppercase hex, matches Node `crypto` (what n8n uses) |
 | `convex/lib/auth.test.ts` | pure permission checks: owner, admin, lender, borrower, admin is *not* the lender |
-| `convex/lib/loanRules.test.ts` | overlap edge cases (shared day, back-to-back, nested, year boundary, symmetry), date validation, 30-day limit, state machine, overdue, expired requests |
-| `convex/permissions.test.ts` | convex-test: new users are never admins; admin functions reject users; internal functions are registered as internal; only the owner edits; admin can remove; can't borrow your own tool; only the lender approves / declines / returns; only the borrower cancels; illegal transitions; overlap refused on request and on approve; returning frees dates; an overdue tool shows as still out and can't be requested or approved until returned; an expired request can't be approved but can be declined |
+| `convex/lib/loanRules.test.ts` | overlap edge cases (shared day, back-to-back, nested, year boundary, symmetry), date validation, 30-day limit, state machine, overdue, expired requests (including a request that covers only yesterday) |
+| `convex/permissions.test.ts` | convex-test: new users are never admins; admin functions reject users; internal functions are registered as internal; only the owner edits; admin can remove; can't borrow your own tool; only the lender approves / declines / returns; only the borrower cancels; illegal transitions; overlap refused on request and on approve; returning frees dates; an overdue tool shows as still out and can't be requested or approved until returned; an expired request can't be approved but can be declined; a request ending yesterday can't be made or approved; `setRole` needs one exact email match (empty, unknown and shared emails refused, spaces trimmed) |
+| `convex/notifications.test.ts` | convex-test with a stubbed `fetch`: signed payload that verifies and has no borrower email; 4xx fails once without retry; 5xx retried, success on attempt 2 recorded once; gives up after 3; missing config, missing recipient email and a crash each recorded as `failed` |
 | `convex/reminders.test.ts` | convex-test: overdue query, skip-if-sent, per-run cap (a re-run gets the rest), idempotent write-back (one row, no downgrade), unsigned / tampered HTTP → 401 with nothing written, signed retry → 200 duplicate, bad input → 400/404, no secret → 500 |
 
 **Checked by hand** (the n8n side): signed / tampered / stale / unsigned requests

@@ -82,10 +82,10 @@ strings avoid timezone shifts (a midnight UTC timestamp shows as the previous
 day in the US), and they sort/compare correctly as plain strings, which makes
 the overlap check and the `by_status_endDate` index for overdue loans simple.
 
-**Trade-off:** "today" depends on timezone. The server uses UTC for new
-requests (with one day of slack, see #13); the UI passes the user's local date
-for display (see #11). A real app would store a timezone per neighbourhood.
-Listed under production changes.
+**Trade-off:** "today" depends on timezone. The server uses UTC for every rule
+(with one day of slack on a new request's start, see #13), and the UI uses the
+same UTC date for anything that mirrors a rule (see #11). A real app would store
+a timezone per neighbourhood. Listed under production changes.
 
 ## 5. Enums as Convex union validators, shared from `schema.ts`
 
@@ -169,8 +169,14 @@ other party's email. Only `admin.allUsers` returns emails.
 
 **Why:** Convex caches query results and re-runs them only when the data they
 read changes. A query that read the clock would serve a stale "today" from the
-cache, so Convex guidelines forbid it. Passing the date in also means "on loan
-until" uses the viewer's local date.
+cache, so Convex guidelines forbid it.
+
+**Which date:** the client sends **UTC** today (`utcToday()` in `lib/ui.ts`),
+the same date the mutations use. So does every badge and button that mirrors a
+rule ("Overdue", "Expired", hiding Approve). With the viewer's local date, a
+user east of UTC just after midnight would see a tool as "Overdue, still out"
+while the server still lets it be booked, or an Approve button the server then
+refuses. The user's local date is only used to pre-fill the date pickers.
 
 **Safe because:** it only affects what's *displayed*. Every rule that matters
 (can I request these dates?) runs in a mutation, which may read the clock.
@@ -188,16 +194,23 @@ button gets a clear error instead of corrupting state.
 ## 13. Request validation rules
 
 - **Start ≤ end, valid real dates** (`2026-02-30` is rejected via a Date round-trip).
-- **Not in the past**, with **one day of slack**: the server's "today" is UTC,
-  so a user in Auckland is a day ahead of the server early in their morning.
-  Without slack they couldn't request "today".
+- **Start not in the past**, with **one day of slack**: the server's "today" is
+  UTC, so a user west of UTC (e.g. New York at 9 pm, when it's already tomorrow
+  in UTC) is a day behind the server late in their evening. Without slack they
+  couldn't request their own "today". Users east of UTC are ahead of the
+  server, so they never need it.
+- **End not before (UTC) today**, no slack. Otherwise a request covering only
+  yesterday would pass the start check and be overdue the moment it was
+  approved. Trade-off: that New York user at 9 pm can't book a loan that ends on
+  their local today; they can start today and end tomorrow.
 - **At most 30 days** (`MAX_LOAN_DAYS`). Not in the brief; stops a single request
   blocking a tool for a year.
 - **One pending request per borrower per tool.** Keeps the lender's inbox clean
   and avoids accidental double-submits.
 - **Can't borrow your own tool.**
 - **Approve refuses an expired request** (`isExpiredRequest`: still pending and
-  its start date is more than a day in the past). Nothing expires requests on a
+  the dates would no longer be accepted, i.e. the start is more than a day in
+  the past or the end is before today). Nothing expires requests on a
   timer, and approving one would create a loan that is overdue at once, so the
   next reminder run would email someone about a tool they never got. The UI
   shows "Expired" and hides Approve; the lender declines and the borrower asks
@@ -338,9 +351,13 @@ stopped → 502 → failed after 3 attempts.
 **What:** `{ eventId, event, loan: { toolName, startDate, endDate },
 recipient: { name, email }, otherParty: { name } }`. Every field is used by
 the message or the dedupe; the loan id, loan status and recipient role were
-dropped because nothing read them. Everything is fixed by the event, not read
-from the live row at send time, so a retry a minute later still describes the
-same event.
+dropped because nothing read them. The payload is built from the live rows on
+each attempt (`buildPayload`), so a retry sends current names and dates. That's
+fine: `eventId` is fixed by the event, which is what the dedupe needs, and the
+only fields that can change between attempts (a renamed tool, an updated name
+or email) are better current than stale. A deleted row makes the send fail with
+"loan, tool or user not found"; a recipient with no email is recorded as failed
+without posting.
 
 **Why:** The brief asks for "only the fields it needs". n8n gets the one email
 address it must send to, not the other party's, no user ids, no tool
@@ -458,9 +475,14 @@ instance, saved when the run ends (two copies arriving at the same moment
 could both send), and re-importing the workflow resets it. Production: an n8n
 Data Table or Redis, plus the provider's idempotency key.
 
-**Known gap:** if the reminder is sent but the write-back fails after its
-retries, Convex has no `sent` row, so tomorrow's run reminds again. That is
+**Known gap:** a reminder can be sent twice on the same day. If it is sent but
+the write-back fails after its retries, Convex has no `sent` row for today, so
+a re-run the same day (manual "Run now", or the run retried) sends it again.
+Two runs at the same moment can also both send before either writes back.
+Tomorrow's reminder is not a duplicate: it has its own key. That is
 at-least-once delivery: an extra email is better than a missed one.
+Production: pass `overdue:{loanId}:{date}` to the mail provider as its
+idempotency key.
 
 ## 30. Error workflow logs; it doesn't write to Convex
 
@@ -476,7 +498,9 @@ recorded through the normal write-back (#29).
 **Rejected inbound requests count too:** in "Loan notifications" the 401
 branch responds, then a Stop and Error node fails the run ("Rejected loan
 event: signature mismatch"), so forged requests show up in the same log
-instead of finishing as successful runs.
+instead of finishing as successful runs. Trade-off: the tunnel URL is public,
+so anyone who finds it can add noise to that log (not harm: nothing is sent).
+Production: rate-limit the webhook and alert on a threshold, not every line.
 
 **Note:** error workflows don't run for executions started in the editor.
 They do run for schedule, webhook and CLI (`n8n execute`) runs. Tested: wrong
@@ -492,19 +516,23 @@ overdue flow can be shown today. Internal = callable only with deploy access
 
 ## 32. Tests: Vitest + convex-test, under `convex/`
 
-**What:** `npm test` runs 78 tests in two layers:
+**What:** `npm test` runs 89 tests in two layers:
 - **Pure unit tests** (`convex/lib/*.test.ts`): HMAC sign/verify (tampered,
   stale, future, missing headers, bad timestamp, uppercase hex, and a
   cross-check against Node's `crypto`, which is what n8n uses), the pure
   permission checks, and the loan rules (overlap edge cases, date validation,
   state machine, overdue, expired requests).
-- **Integration tests** (`convex/permissions.test.ts`, `convex/reminders.test.ts`)
-  with `convex-test`: real functions, an in-memory DB, fake signed-in users.
+- **Integration tests** (`convex/permissions.test.ts`, `convex/reminders.test.ts`,
+  `convex/notifications.test.ts`) with `convex-test`: real functions, an
+  in-memory DB, fake signed-in users, and a stubbed `fetch` for the webhook.
   They call mutations the way a browser console could: non-lender approves,
   owner borrows own tool, overlapping approval, admin-only queries, idempotent
   write-back, and the signed HTTP endpoints (`t.fetch`). A "time passing" group
   moves the fake clock forward: an overdue tool can't be re-booked until it's
-  returned, and an expired request can't be approved.
+  returned, and an expired request can't be approved (including one that
+  covers only yesterday). The notification tests check the signed payload, the
+  retry policy (4xx once, 5xx up to 3 times) and that missing config, a missing
+  email or a crash are each recorded as `failed`.
 
 **Why this split:** the rules worth testing most are pure functions, so they're
 fast and need no setup. The integration tests prove the rules are actually
