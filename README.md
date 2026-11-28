@@ -89,19 +89,20 @@ sequenceDiagram
   participant A as notifications.send
   participant N as n8n "Loan notifications"
   B->>C: loans.request(toolId, dates)
-  C->>C: requireUser, not own tool, dates, overlap
+  C->>C: requireUser, not own tool, dates, not still out, overlap
   C->>S: runAfter(0, send) — same transaction
   S->>A: run
   A->>A: build minimal payload, HMAC-sign "ts.body"
   A->>N: POST /webhook/lendloop-loan-event
   N->>N: verify signature + 5-min window
   alt valid
-    N->>N: build message, send (mock email, 3 tries)
+    N->>N: build message, send unless eventId already sent (mock email, 3 tries)
     N-->>A: 200 {ok, eventId}
     A->>C: automationEvents = sent
   else bad signature
     N-->>A: 401 (no retry)
     A->>C: automationEvents = failed
+    N->>N: fail the run → "Error handler" logs it
   end
   Note over A: network error / 429 / 5xx → retry after 10 s, then 60 s
 ```
@@ -118,15 +119,16 @@ sequenceDiagram
   N->>H: GET /overdue-loans (signed)
   H->>H: verify HMAC first
   H->>Q: today (UTC, decided by Convex)
-  Q-->>H: approved loans with endDate < today,<br/>minus ones already "sent" today
-  H-->>N: {today, loans[]}
+  Q-->>H: approved loans with endDate < today,<br/>minus ones already "sent" today (max 100)
+  H-->>N: {today, loans[], hasMore}
   loop each loan
-    N->>N: send reminder (mock, 3 tries; failure → "failed", run continues)
+    N->>N: send reminder (mock, up to 3 tries for this loan;<br/>failure → "failed", run continues)
     N->>H: POST /reminder-status {loanId, date: today, status} (signed)
     H->>M: key overdue:{loanId}:{date}
     M-->>H: created | updated | duplicate
     H-->>N: 200
   end
+  Note over N,H: no response / 429 / 5xx → retry (3 attempts); other 4xx → fail at once
   Note over N: execution fails → "Error handler" workflow logs it
 ```
 
@@ -290,6 +292,12 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
   early feedback. Again on approve, which is authoritative: Convex mutations are
   serializable transactions, so two approvals racing for the same dates can't
   both succeed.
+- **An overdue tool is still out.** An approved loan past its end date blocks the
+  tool until the lender marks it returned: the tools page shows "Overdue, still
+  out" instead of "Available", and new requests and approvals are refused.
+- **Stale requests expire.** A pending request whose start date has passed can't
+  be approved (it would be overdue the moment it's approved); it shows as
+  "Expired" and the lender can only decline it.
 
 ---
 
@@ -312,7 +320,7 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
   All are git-ignored.
 - Workflows read the secret through `$env`, so it's never stored in a node. The
   export script fails if the secret appears in any exported file. Final check
-  (phase 5): `grep -F "$secret" n8n/workflows/*.json` → **no matches**; no
+  before submitting: `grep -F "$secret" n8n/workflows/*.json` → **no matches**; no
   `credentials` blocks; no email addresses.
 - Setup writes the secret to both places without printing it.
 
@@ -322,9 +330,9 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
   rejects the response instead of leaking it.
 - **Other users' emails never reach the browser.** Loan and tool views show names
   and the Trusted badge. Only the admin users table includes emails.
-- **Webhook payloads carry only what the message needs:** event, tool name, dates,
-  new status, recipient name + email, and the other party's **name** (not their
-  email). No user ids, no descriptions.
+- **Webhook payloads carry only what the message needs:** event id (for dedupe),
+  event, tool name, dates, recipient name + email, and the other party's **name**
+  (not their email). No user ids, no loan status, no descriptions.
 - **The overdue endpoint returns only:** loan id, tool name, end date, days overdue,
   borrower name + email, lender name.
 - **Error details** (`automationEvents.detail`) stay in the DB and dashboard. The UI
@@ -343,8 +351,8 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| **LendLoop - Loan notifications** | webhook from Convex | verify → build message → send (mock email) → 200; invalid → 401 |
-| **LendLoop - Overdue reminders** | daily 09:00 Europe/Tirane + manual | signed GET overdue loans → per loan: send reminder → signed write-back |
+| **LendLoop - Loan notifications** | webhook from Convex | verify → build message → send once per `eventId` (mock email) → 200; invalid → 401, then the run fails so the Error handler logs it |
+| **LendLoop - Overdue reminders** | daily 09:00 Europe/Tirane + manual | GET overdue loans → per loan: send reminder → write-back (both Convex calls signed) |
 | **LendLoop - Error handler** | error trigger for both | logs `[automation error] workflow=… node=… error=… execution=…` |
 
 **Idempotency**
@@ -356,26 +364,39 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
     both insert.
 - **Re-running the workflow** the same day skips loans already `sent` today and retries
   the ones that `failed`.
+- **One run handles at most 100 loans.** Already-reminded loans are skipped *before*
+  the cap, so a second run picks up the next batch; the response's `hasMore` flag
+  makes n8n log a warning when that's needed.
 - **The date in the key is decided by Convex** (UTC) and echoed back by n8n. A run
   that crosses midnight still uses one date, and only today or yesterday is accepted.
 - **Notifications:** `eventId = notify:{loanId}:{event}` is stable across retries.
-  Each event happens at most once per loan (the state machine guarantees it), so the
-  receiver can drop duplicates.
+  Each event happens at most once per loan (the state machine guarantees it), so n8n
+  drops repeats: seen ids are kept for 7 days in the workflow's static data, and a
+  repeat (a Convex retry after a lost 200, or a replay inside the 5-minute window)
+  gets a 200 without a second email.
 
 **Retries**
 
 | Where | What | Policy |
 |---|---|---|
 | Convex → n8n | `notifications.send` via the scheduler | network error / timeout (10 s) / 429 / 5xx → retry after 10 s, then 60 s (3 attempts); other 4xx → fail immediately |
-| n8n HTTP nodes | GET overdue, POST write-back | 3 tries, 5 s / 2 s apart |
-| n8n send nodes | mock email | 3 tries; a final failure becomes a `failed` item, so the other borrowers still get theirs |
+| n8n → Convex | GET overdue, POST write-back (Code nodes) | same policy as above: no response / 429 / 5xx → retry after 2 s, then 5 s (3 attempts), re-signed each time; other 4xx → fail immediately |
+| n8n reminder | mock email, **per loan** | transient error → retry after 1 s, then 3 s (3 attempts); permanent error (rejected address) → no retry. A final failure is written back as `failed`; the other borrowers still get theirs |
+| n8n notification | mock email | node-level Retry On Fail, 3 tries, 2 s apart (one event per run, so a retry can't re-send to anyone else) |
+
+Why the reminder retries live in code: n8n's node-level Retry On Fail never fires
+in per-item mode with "continue on error", and without that setting it re-runs
+*every* item, re-sending to borrowers who already got their reminder.
 
 **Failures are never silent**
 - Every final notification outcome is an `automationEvents` row (`sent` / `failed`
   plus detail), shown on the loan card.
 - Per-loan reminder failures are written back as `failed` and show on the card.
 - Run-level failures (Convex down, bad signature, a bug) fail the execution, which
-  triggers the **Error handler**.
+  triggers the **Error handler**. A failed write-back doesn't stop the others: every
+  loan is reported, then the run fails if any write-back failed.
+- Inbound requests n8n rejects (bad signature) get their 401 and then fail the run,
+  so they show up in the Error handler's log too.
 - Known gap: delivery is **at-least-once**. If a reminder is sent but every write-back
   retry fails, tomorrow's run sends again. An extra email is better than a missed
   one.
@@ -385,29 +406,34 @@ public query and mutation starts with one of these helpers from `convex/lib/auth
 ## Testing
 
 ```bash
-npm test          # Vitest: 72 tests, ~0.3 s
+npm test          # Vitest: 78 tests, ~0.4 s
 ```
 
 | File | Covers |
 |---|---|
 | `convex/lib/hmac.test.ts` | sign/verify round trip, tampered body, wrong secret, fresh timestamp on an old signature, stale / future / edge of window, missing headers, bad timestamps, uppercase hex, matches Node `crypto` (what n8n uses) |
 | `convex/lib/auth.test.ts` | pure permission checks: owner, admin, lender, borrower, admin is *not* the lender |
-| `convex/lib/loanRules.test.ts` | overlap edge cases (shared day, back-to-back, nested, year boundary, symmetry), date validation, 30-day limit, state machine, overdue |
-| `convex/permissions.test.ts` | convex-test: new users are never admins; admin functions reject users; internal functions are registered as internal; only the owner edits; admin can remove; can't borrow your own tool; only the lender approves / declines / returns; only the borrower cancels; illegal transitions; overlap refused on request and on approve; returning frees dates |
-| `convex/reminders.test.ts` | convex-test: overdue query, skip-if-sent, idempotent write-back (one row, no downgrade), unsigned / tampered HTTP → 401 with nothing written, signed retry → 200 duplicate, bad input → 400/404, no secret → 500 |
+| `convex/lib/loanRules.test.ts` | overlap edge cases (shared day, back-to-back, nested, year boundary, symmetry), date validation, 30-day limit, state machine, overdue, expired requests |
+| `convex/permissions.test.ts` | convex-test: new users are never admins; admin functions reject users; internal functions are registered as internal; only the owner edits; admin can remove; can't borrow your own tool; only the lender approves / declines / returns; only the borrower cancels; illegal transitions; overlap refused on request and on approve; returning frees dates; an overdue tool shows as still out and can't be requested or approved until returned; an expired request can't be approved but can be declined |
+| `convex/reminders.test.ts` | convex-test: overdue query, skip-if-sent, per-run cap (a re-run gets the rest), idempotent write-back (one row, no downgrade), unsigned / tampered HTTP → 401 with nothing written, signed retry → 200 duplicate, bad input → 400/404, no secret → 500 |
 
 **Checked by hand** (the n8n side): signed / tampered / stale / unsigned requests
 against the live tunnel and the Convex endpoints; workflow re-runs (no duplicates);
-a failing reminder (`.invalid` address) not blocking the others; and the error
-workflow firing on a scheduled run with a wrong secret.
+a failing reminder (`.invalid` address) failing once without retry and not blocking
+the others, and a transient one (`.flaky`) succeeding on the second attempt; a wrong
+secret → one 401, no retry, Error handler fires; Convex unreachable → 3 attempts,
+then the Error handler; the same signed notification sent twice → one email; a
+forged notification → 401 and an `[automation error]` line.
 
 ---
 
 ## What I'd change for production
 
 - **Real email provider** (Postmark / SES / Resend) instead of the mock node. Store
-  the API key as an n8n credential and dedupe on `eventId` / the reminder key at
-  the provider (an idempotency key header).
+  the API key as an n8n credential and pass `eventId` / the reminder key to the
+  provider as its idempotency key, so a send whose result was lost isn't repeated.
+  Move the seen-`eventId` list from workflow static data to an n8n Data Table or
+  Redis, which is shared across n8n workers and atomic.
 - **Don't expose the n8n editor.** Use a named Cloudflare Tunnel or a reverse proxy that
   forwards only `/webhook/*`, with the editor behind SSO or a VPN and a stable
   hostname (no more re-setting `N8N_WEBHOOK_URL`).

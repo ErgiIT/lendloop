@@ -196,8 +196,14 @@ button gets a clear error instead of corrupting state.
 - **One pending request per borrower per tool.** Keeps the lender's inbox clean
   and avoids accidental double-submits.
 - **Can't borrow your own tool.**
+- **Approve refuses an expired request** (`isExpiredRequest`: still pending and
+  its start date is more than a day in the past). Nothing expires requests on a
+  timer, and approving one would create a loan that is overdue at once, so the
+  next reminder run would email someone about a tool they never got. The UI
+  shows "Expired" and hides Approve; the lender declines and the borrower asks
+  again with new dates.
 
-All live in pure functions (no database), so Phase 5 can unit-test them directly.
+All live in pure functions (no database), so they are unit-tested directly.
 
 ## 14. Overlap is checked on request AND on approve
 
@@ -217,6 +223,14 @@ or unique constraints needed.
 **Index:** `by_toolId_and_status_and_endDate` lets the check read only approved
 loans for that tool that end on/after the requested start, then filter the few
 remaining in code.
+
+**An overdue loan still blocks the tool.** Date overlap alone isn't enough: an
+approved loan whose end date has passed means the tool is in the borrower's
+garage until the lender marks it returned. `findOverdueLoan` (same index,
+`endDate < today`, first match) makes `request` and `approve` refuse with
+"This tool hasn't come back from its last loan yet", and `tools.list` returns
+`overdueSince` so the page shows "Overdue, still out" instead of "Available".
+Both checks live in `convex/lib/availability.ts`.
 
 ## 15. One "remove listing" path for owners and admins
 
@@ -249,7 +263,8 @@ cosmetic change.
 calls functions as a made-up user against the dev deployment. I used it to
 check every refusal (borrow own tool, approve someone else's request, edit or
 remove another user's tool, non-admin calling admin functions, signed-out
-calling `tools.list`). Phase 5 turns these into automated tests.
+calling `tools.list`). The same checks now run as automated tests in
+`convex/permissions.test.ts`.
 
 ## 19. Webhooks are scheduled from the mutation, sent from an action
 
@@ -285,7 +300,7 @@ A polling worker reading an outbox table (more moving parts).
 - **Constant-time compare**: `===` stops at the first wrong character, and
   that timing difference can be measured to guess a signature byte by byte.
   n8n uses Node's `crypto.timingSafeEqual`; the Convex runtime has no
-  equivalent, so `constantTimeEqual` is a small XOR loop (used in phase 4).
+  equivalent, so `constantTimeEqual` is a small XOR loop.
 
 **Why Web Crypto in Convex:** `crypto.subtle` exists in the default runtime, so
 no `"use node"` file is needed.
@@ -307,17 +322,25 @@ action sits idle (actions have a time limit and cost while running).
 
 **Delivery is at-least-once:** if n8n handled the request but the response was
 lost, we send again. The payload's `eventId` (`notify:<loanId>:<event>`) is
-stable across retries, so a real sender would skip IDs it already processed.
+stable across retries, and n8n skips ids it has already sent (#29), so the
+borrower still gets one email.
+
+**Same policy on the n8n side:** n8n's HTTP Request node retries *any* error,
+4xx included. So n8n's calls to Convex are Code nodes using
+`this.helpers.httpRequest` with `ignoreHttpStatusErrors`, which retry only no
+response / 429 / 5xx (3 attempts, 2 s then 5 s) and re-sign every attempt.
 
 **Verified:** wrong secret in Convex → 401 → failed after 1 attempt; n8n
 stopped → 502 → failed after 3 attempts.
 
 ## 22. Minimal webhook payload
 
-**What:** `{ eventId, event, loan: { id, toolName, startDate, endDate, status },
-recipient: { role, name, email }, otherParty: { name } }`. `status` is the new
-loan status, derived from the event (not read from the live row), so a retry
-a minute later still describes the same event.
+**What:** `{ eventId, event, loan: { toolName, startDate, endDate },
+recipient: { name, email }, otherParty: { name } }`. Every field is used by
+the message or the dedupe; the loan id, loan status and recipient role were
+dropped because nothing read them. Everything is fixed by the event, not read
+from the live row at send time, so a retry a minute later still describes the
+same event.
 
 **Why:** The brief asks for "only the fields it needs". n8n gets the one email
 address it must send to, not the other party's, no user ids, no tool
@@ -333,7 +356,8 @@ only contains the variable *name*.
 
 **Export check:** `./n8n/export-workflows.sh` greps the exported files for the
 secret value and exits non-zero if found. It also removes n8n's `shared` block
-(the owner's project, which would include your name/email).
+(the owner's project, which would include your name/email) and clears
+`staticData` (runtime state such as the seen-`eventId` list).
 
 **Alternative:** an n8n Credential (encrypted in n8n's DB). Better in a team
 instance, but Code nodes can't read credentials, and HMAC over the raw body
@@ -361,8 +385,14 @@ execution between majors). Upgrading becomes a visible diff.
 
 **What:** n8n's Schedule Trigger (daily 09:00 Europe/Tirane) calls
 `GET /overdue-loans`; Convex returns approved loans with `endDate < today`
-(index `by_status_and_endDate`, capped at 100), minus loans already reminded
-successfully today. n8n sends, then reports each result to `POST /reminder-status`.
+(index `by_status_and_endDate`), minus loans already reminded successfully
+today. n8n sends, then reports each result to `POST /reminder-status`.
+
+**Per-run cap:** at most 100 loans per run (and at most 1,000 rows scanned).
+Already-reminded loans are skipped *before* the cap, so a second run the same
+day gets the next batch instead of the same 100; `hasMore: true` tells n8n to
+log a warning. Taking 100 and then filtering would starve loan 101 onwards
+forever.
 
 **Why:** The brief puts the schedule in n8n. Keeping the *query* in Convex
 means the overdue rule lives in one place (`isOverdue` / the index) and n8n
@@ -392,8 +422,8 @@ no row → insert (`created`); row is `sent` → no change (`duplicate`);
 row is `failed` and the new report is `sent` → upgrade (`updated`).
 Duplicates still return **200**.
 
-**Why:** The HTTP node retries on timeouts, so Convex can receive the same
-report twice (the first succeeded but the response was lost). Returning 200
+**Why:** n8n retries the write-back when it gets no response, so Convex can
+receive the same report twice (the first succeeded but the response was lost). Returning 200
 for a duplicate lets the retry succeed instead of failing the workflow.
 Convex mutations are serializable transactions, so two identical reports
 arriving at the same time can't both insert: one commits, the other re-runs
@@ -403,14 +433,30 @@ and sees the row.
 
 ## 29. One failed reminder doesn't stop the others
 
-**What:** "Send reminder" retries 3 times, then *continues* with an error item
-(`onError: continueRegularOutput`) that is written back as `status: "failed"`.
-The demo marks addresses ending in `.invalid` as rejected by the provider.
+**What:** "Send reminder" retries **each loan on its own**, inside the Code
+node: a transient error is retried after 1 s, then 3 s (3 attempts); a
+permanent one (address rejected) isn't retried. A loan that still fails comes
+out as `{ error }` and is written back as `status: "failed"`. The demo treats
+addresses ending in `.invalid` as rejected and `.flaky` as failing once.
 
-**Why:** A bad address is a per-loan problem; it should be visible on that
-loan ("Overdue reminder failed"), not abort the run for every other borrower.
-Whole-run problems (Convex down, bad signature) *do* fail the execution, which
-triggers the Error workflow (#30).
+**Why not n8n's Retry On Fail:** it works per node, not per item. With
+"continue on error" in per-item mode the node never fails, so it never
+retries (checked in n8n's task-runner source). Without it, a retry re-runs
+every item and re-sends to borrowers who already got their reminder.
+
+**Why continue:** a bad address is a per-loan problem; it should be visible on
+that loan ("Overdue reminder failed"), not abort the run for every other
+borrower. The write-back step works the same way: it reports every loan, then
+fails the run if any report failed. Whole-run problems (Convex down, bad
+signature) fail the execution, which triggers the Error workflow (#30).
+
+**Notifications dedupe on `eventId`:** "Send notification" keeps the ids it
+has sent in the workflow's static data (7-day expiry) and answers a repeat
+with 200 without sending. That covers a Convex retry after a lost 200 and a
+replay inside the 5-minute signature window. Limits: static data is per n8n
+instance, saved when the run ends (two copies arriving at the same moment
+could both send), and re-importing the workflow resets it. Production: an n8n
+Data Table or Redis, plus the provider's idempotency key.
 
 **Known gap:** if the reminder is sent but the write-back fails after its
 retries, Convex has no `sent` row, so tomorrow's run reminds again. That is
@@ -427,9 +473,16 @@ workflow-level failure (e.g. Convex unreachable) has no loan, and if Convex is
 the thing that's down the report would fail too. Per-loan failures are already
 recorded through the normal write-back (#29).
 
-**Note:** n8n runs error workflows only for automatic (trigger) executions, not
-for manual/CLI runs. Tested by running the schedule every minute against a
-wrong secret: the GET failed 3× with 401, then the handler logged the failure.
+**Rejected inbound requests count too:** in "Loan notifications" the 401
+branch responds, then a Stop and Error node fails the run ("Rejected loan
+event: signature mismatch"), so forged requests show up in the same log
+instead of finishing as successful runs.
+
+**Note:** error workflows don't run for executions started in the editor.
+They do run for schedule, webhook and CLI (`n8n execute`) runs. Tested: wrong
+secret → the GET failed after 1 attempt with 401 (no retry), then the handler
+logged it; Convex unreachable → 3 attempts, then the handler; a forged
+notification → 401, then the handler.
 
 ## 31. `testing:backdateLoan` for demos
 
@@ -439,17 +492,19 @@ overdue flow can be shown today. Internal = callable only with deploy access
 
 ## 32. Tests: Vitest + convex-test, under `convex/`
 
-**What:** `npm test` runs 72 tests in two layers:
+**What:** `npm test` runs 78 tests in two layers:
 - **Pure unit tests** (`convex/lib/*.test.ts`): HMAC sign/verify (tampered,
   stale, future, missing headers, bad timestamp, uppercase hex, and a
   cross-check against Node's `crypto`, which is what n8n uses), the pure
   permission checks, and the loan rules (overlap edge cases, date validation,
-  state machine, overdue).
+  state machine, overdue, expired requests).
 - **Integration tests** (`convex/permissions.test.ts`, `convex/reminders.test.ts`)
   with `convex-test`: real functions, an in-memory DB, fake signed-in users.
   They call mutations the way a browser console could: non-lender approves,
   owner borrows own tool, overlapping approval, admin-only queries, idempotent
-  write-back, and the signed HTTP endpoints (`t.fetch`).
+  write-back, and the signed HTTP endpoints (`t.fetch`). A "time passing" group
+  moves the fake clock forward: an overdue tool can't be re-booked until it's
+  returned, and an expired request can't be approved.
 
 **Why this split:** the rules worth testing most are pure functions, so they're
 fast and need no setup. The integration tests prove the rules are actually
@@ -468,10 +523,10 @@ fast and need no setup. The integration tests prove the rules are actually
   (Vitest 5 requires ≥22 types).
 
 **Not tested automatically:** the React UI and the n8n workflows. The
-workflows were tested by hand (signed/tampered/stale requests, re-runs, the
-error workflow); see README "Testing".
+workflows were tested by hand (signed/tampered/stale requests, re-runs,
+per-loan retries, 4xx vs 5xx, dedupe, the error workflow); see README "Testing".
 
-## 33. Security review (phase 5)
+## 33. Security review
 
 Went through every public Convex function, the HTTP routes, the n8n setup and
 the env files. Changes made:
