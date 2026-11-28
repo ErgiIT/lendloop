@@ -1,7 +1,7 @@
 import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import type { Doc, Id } from "./_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
 import {
   getActiveTool,
   isToolOwner,
@@ -9,37 +9,22 @@ import {
   requireLender,
   requireUser,
 } from "./lib/auth";
+import { findApprovedOverlap, findOverdueLoan } from "./lib/availability";
 import { withNames } from "./lib/loanView";
 import { notifyLoanEvent } from "./notifications";
 import {
   canTransition,
-  rangesOverlap,
+  isExpiredRequest,
   toDateString,
   validateLoanDates,
 } from "./lib/loanRules";
 
 const LIST_LIMIT = 50;
 
-// ---------- helpers ----------
+const STILL_OUT_MESSAGE =
+  "This tool hasn't come back from its last loan yet. It can be booked again once the lender marks it returned.";
 
-/**
- * Approved loans on this tool that share at least one day with the range.
- * The index lets us skip every loan that ended before `startDate`; the rest
- * are checked with the pure `rangesOverlap` rule.
- */
-async function findApprovedOverlap(
-  ctx: QueryCtx,
-  toolId: Id<"tools">,
-  range: { startDate: string; endDate: string },
-): Promise<Doc<"loans"> | null> {
-  const candidates = await ctx.db
-    .query("loans")
-    .withIndex("by_toolId_and_status_and_endDate", (q) =>
-      q.eq("toolId", toolId).eq("status", "approved").gte("endDate", range.startDate),
-    )
-    .take(100);
-  return candidates.find((loan) => rangesOverlap(loan, range)) ?? null;
-}
+// ---------- helpers ----------
 
 /** Move a loan to a new status, enforcing the state machine. */
 async function setStatus(
@@ -67,7 +52,8 @@ export const request = mutation({
       throw new ConvexError("You can't borrow your own tool.");
     }
 
-    const dateError = validateLoanDates(startDate, endDate, toDateString(Date.now()));
+    const today = toDateString(Date.now());
+    const dateError = validateLoanDates(startDate, endDate, today);
     if (dateError) throw new ConvexError(dateError);
 
     // One open request per person per tool keeps the lender's inbox sane.
@@ -83,7 +69,10 @@ export const request = mutation({
       throw new ConvexError("You already have a pending request for this tool.");
     }
 
-    // Early, friendly check. The authoritative one runs again on approve.
+    // Early, friendly checks. The authoritative ones run again on approve.
+    if (await findOverdueLoan(ctx, toolId, today)) {
+      throw new ConvexError(STILL_OUT_MESSAGE);
+    }
     if (await findApprovedOverlap(ctx, toolId, { startDate, endDate })) {
       throw new ConvexError("The tool is already booked for some of those dates.");
     }
@@ -117,9 +106,12 @@ export const cancel = mutation({
 // ---------- lender actions ----------
 
 /**
- * Lender approves a request. Rejected if the dates overlap a loan that's
- * already approved. Convex mutations are serializable transactions, so two
- * approvals racing for the same dates can't both succeed: one sees the other.
+ * Lender approves a request. Rejected if:
+ *   - the start date has passed (the request sat pending too long),
+ *   - the tool is still out on an overdue loan,
+ *   - the dates overlap a loan that's already approved.
+ * Convex mutations are serializable transactions, so two approvals racing for
+ * the same dates can't both succeed: one sees the other.
  */
 export const approve = mutation({
   args: { loanId: v.id("loans") },
@@ -129,6 +121,16 @@ export const approve = mutation({
       throw new ConvexError(`This request is already ${loan.status}, so it can't be approved.`);
     }
     await getActiveTool(ctx, loan.toolId);
+
+    const today = toDateString(Date.now());
+    if (isExpiredRequest(loan, today)) {
+      throw new ConvexError(
+        "This request's start date has passed. Decline it; the borrower can ask again with new dates.",
+      );
+    }
+    if (await findOverdueLoan(ctx, loan.toolId, today)) {
+      throw new ConvexError(STILL_OUT_MESSAGE);
+    }
 
     const clash = await findApprovedOverlap(ctx, loan.toolId, loan);
     if (clash) {

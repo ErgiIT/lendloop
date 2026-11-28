@@ -35,6 +35,17 @@ export function OverdueBadge() {
   );
 }
 
+export function ExpiredBadge() {
+  return (
+    <span
+      title="The start date has passed, so this request can only be declined or cancelled"
+      className="rounded-full bg-stone-200 px-2 py-0.5 text-xs font-medium text-stone-700"
+    >
+      Expired
+    </span>
+  );
+}
+
 export function Pill({ children }: { children: React.ReactNode }) {
   return (
     <span className="rounded-full bg-stone-100 px-2 py-0.5 text-xs text-stone-700">{children}</span>

@@ -3,8 +3,8 @@
 import { useEffect, useState } from "react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
-import { isOverdue } from "@/convex/lib/loanRules";
-import { OverdueBadge, StatusBadge, TrustedBadge } from "./Badges";
+import { isExpiredRequest, isOverdue } from "@/convex/lib/loanRules";
+import { ExpiredBadge, OverdueBadge, StatusBadge, TrustedBadge } from "./Badges";
 
 /** A loan as returned by the list queries (loan + names, see convex/lib/loanView.ts). */
 export type LoanRow = FunctionReturnType<typeof api.loans.myRequests>[number];
@@ -34,6 +34,7 @@ export function LoanCard({
             <h2 className="font-medium">{loan.toolName}</h2>
             <StatusBadge status={loan.status} />
             {isOverdue(loan, today) && <OverdueBadge />}
+            {isExpiredRequest(loan, today) && <ExpiredBadge />}
             {loan.toolRemoved && <span className="text-xs text-stone-400">(listing removed)</span>}
           </div>
           <p className="text-sm text-stone-600">

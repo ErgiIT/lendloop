@@ -188,3 +188,42 @@ describe("overlap check", () => {
     ).rejects.toThrow("already have a pending request");
   });
 });
+
+describe("time passing", () => {
+  // Loans can only be created with future dates, so these tests create one
+  // normally and then move its dates into the past, as days going by would.
+  test("an overdue, unreturned tool shows as still out and can't be booked again", async () => {
+    const { t, alice, bob, eve, toolId, days } = await setup();
+    const first = await bob.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(3) });
+    await alice.mutation(api.loans.approve, { loanId: first });
+    await t.run((ctx) => ctx.db.patch("loans", first, { startDate: days(-8), endDate: days(-3) }));
+
+    const [row] = await eve.query(api.tools.list, { today: days(0) });
+    expect(row.overdueSince).toBe(days(-3));
+    expect(row.onLoanUntil).toBeNull();
+
+    // New request: refused even for dates that don't overlap the old loan.
+    await expect(
+      eve.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(2) }),
+    ).rejects.toThrow("hasn't come back");
+
+    // Approving a request that was made before the tool went overdue is refused too.
+    await t.run((ctx) => ctx.db.patch("loans", first, { endDate: days(5) }));
+    const second = await eve.mutation(api.loans.request, { toolId, startDate: days(6), endDate: days(7) });
+    await t.run((ctx) => ctx.db.patch("loans", first, { endDate: days(-3) }));
+    await expect(alice.mutation(api.loans.approve, { loanId: second })).rejects.toThrow("hasn't come back");
+
+    // Once it's marked returned, it's free again.
+    await alice.mutation(api.loans.markReturned, { loanId: first });
+    await alice.mutation(api.loans.approve, { loanId: second });
+  });
+
+  test("a pending request whose start date has passed can't be approved, only declined", async () => {
+    const { t, alice, bob, toolId, days } = await setup();
+    const loanId = await bob.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(3) });
+    await t.run((ctx) => ctx.db.patch("loans", loanId, { startDate: days(-27), endDate: days(-25) }));
+
+    await expect(alice.mutation(api.loans.approve, { loanId })).rejects.toThrow("start date has passed");
+    await alice.mutation(api.loans.decline, { loanId });
+  });
+});

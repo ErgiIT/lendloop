@@ -4,6 +4,7 @@ import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { ActionButton, LoanCard, type LoanRow } from "@/components/LoanCard";
 import { SignedInGate } from "@/components/SignedInGate";
+import { isExpiredRequest } from "@/convex/lib/loanRules";
 import { localToday } from "@/lib/ui";
 import { useRunWithError } from "@/lib/useRunWithError";
 
@@ -50,9 +51,11 @@ function IncomingRow({ loan, today }: { loan: LoanRow; today: string }) {
   if (loan.status === "pending") {
     actions = (
       <>
-        <ActionButton tone="primary" disabled={busy} onClick={() => run(() => approve({ loanId }))}>
-          Approve
-        </ActionButton>
+        {!isExpiredRequest(loan, today) && (
+          <ActionButton tone="primary" disabled={busy} onClick={() => run(() => approve({ loanId }))}>
+            Approve
+          </ActionButton>
+        )}
         <ActionButton tone="danger" disabled={busy} onClick={() => run(() => decline({ loanId }))}>
           Decline
         </ActionButton>

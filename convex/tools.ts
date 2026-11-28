@@ -7,6 +7,7 @@ import {
   requireToolOwner,
   requireUser,
 } from "./lib/auth";
+import { findOverdueLoan } from "./lib/availability";
 import { isValidDate } from "./lib/loanRules";
 import { notifyLoanEvent } from "./notifications";
 
@@ -65,6 +66,8 @@ export const list = query({
           )
           .take(10);
         const current = bookings.find((loan) => loan.startDate <= today);
+        // Past its end date and not returned yet: still out, not "Available".
+        const overdue = await findOverdueLoan(ctx, tool._id, today);
 
         return {
           _id: tool._id,
@@ -77,6 +80,7 @@ export const list = query({
             name: owner?.name ?? "Unknown",
             isTrustedLender: owner?.isTrustedLender ?? false,
           },
+          overdueSince: overdue?.endDate ?? null,
           onLoanUntil: current?.endDate ?? null,
           upcoming: bookings
             .filter((loan) => loan.startDate > today)

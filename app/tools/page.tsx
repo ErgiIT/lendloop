@@ -71,7 +71,11 @@ function ToolCard({ tool, today }: { tool: ToolRow; today: string }) {
             {!tool.isMine && tool.owner.isTrustedLender && <TrustedBadge />}
           </p>
         </div>
-        {tool.onLoanUntil ? (
+        {tool.overdueSince ? (
+          <span className="shrink-0 text-xs font-medium text-rose-700">
+            Overdue, still out (due {tool.overdueSince})
+          </span>
+        ) : tool.onLoanUntil ? (
           <span className="shrink-0 text-xs font-medium text-amber-700">
             On loan until {tool.onLoanUntil}
           </span>
@@ -93,7 +97,14 @@ function ToolCard({ tool, today }: { tool: ToolRow; today: string }) {
         </p>
       )}
 
-      {!tool.isMine && <RequestForm toolId={tool._id} today={today} />}
+      {!tool.isMine &&
+        (tool.overdueSince ? (
+          <p className="border-t border-stone-100 pt-3 text-sm text-stone-500">
+            Can be requested again once it&apos;s returned.
+          </p>
+        ) : (
+          <RequestForm toolId={tool._id} today={today} />
+        ))}
     </li>
   );
 }

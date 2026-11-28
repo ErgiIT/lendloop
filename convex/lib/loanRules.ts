@@ -87,6 +87,18 @@ export function canTransition(from: LoanStatus, to: LoanStatus): boolean {
   return ALLOWED_TRANSITIONS[from].includes(to);
 }
 
+/**
+ * A pending request whose start date has already passed (same one-day slack as
+ * `validateLoanDates`). Approving it would create a loan that is overdue, or
+ * nearly so, the moment it starts, so the server refuses and the UI labels it.
+ */
+export function isExpiredRequest(
+  loan: { status: LoanStatus; startDate: string },
+  today: string,
+): boolean {
+  return loan.status === "pending" && loan.startDate < addDays(today, -1);
+}
+
 /** An approved loan whose end date has passed and that hasn't been returned. */
 export function isOverdue(loan: { status: LoanStatus; endDate: string }, today: string): boolean {
   return loan.status === "approved" && loan.endDate < today;

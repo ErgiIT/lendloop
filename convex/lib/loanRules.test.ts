@@ -3,6 +3,7 @@ import {
   MAX_LOAN_DAYS,
   addDays,
   canTransition,
+  isExpiredRequest,
   isOverdue,
   isValidDate,
   loanLengthInDays,
@@ -102,5 +103,18 @@ describe("isOverdue", () => {
   test("only approved loans can be overdue", () => {
     expect(isOverdue({ status: "returned", endDate: "2026-11-01" }, today)).toBe(false);
     expect(isOverdue({ status: "pending", endDate: "2026-11-01" }, today)).toBe(false);
+  });
+});
+
+describe("isExpiredRequest", () => {
+  const today = "2026-11-28";
+  test("pending with a start date before yesterday", () => {
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-26" }, today)).toBe(true);
+  });
+  test("yesterday still counts as current (same one-day slack as new requests)", () => {
+    expect(isExpiredRequest({ status: "pending", startDate: "2026-11-27" }, today)).toBe(false);
+  });
+  test("only pending requests expire", () => {
+    expect(isExpiredRequest({ status: "approved", startDate: "2026-11-01" }, today)).toBe(false);
   });
 });

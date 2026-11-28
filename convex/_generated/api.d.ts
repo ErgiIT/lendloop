@@ -11,6 +11,7 @@
 import type * as admin from "../admin.js";
 import type * as http from "../http.js";
 import type * as lib_auth from "../lib/auth.js";
+import type * as lib_availability from "../lib/availability.js";
 import type * as lib_hmac from "../lib/hmac.js";
 import type * as lib_loanRules from "../lib/loanRules.js";
 import type * as lib_loanView from "../lib/loanView.js";
@@ -31,6 +32,7 @@ declare const fullApi: ApiFromModules<{
   admin: typeof admin;
   http: typeof http;
   "lib/auth": typeof lib_auth;
+  "lib/availability": typeof lib_availability;
   "lib/hmac": typeof lib_hmac;
   "lib/loanRules": typeof lib_loanRules;
   "lib/loanView": typeof lib_loanView;
