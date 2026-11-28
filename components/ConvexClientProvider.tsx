@@ -8,8 +8,9 @@ import { StoreUser } from "./StoreUser";
 
 const convex = new ConvexReactClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
 
-// Bridges Clerk and Convex: Clerk's session token (from the "convex" JWT
-// template) is attached to every Convex request, so ctx.auth works server-side.
+// Bridges Clerk and Convex: Clerk's session token (which carries aud "convex"
+// via Clerk's native Convex integration, no JWT template) is attached to every
+// Convex request, so ctx.auth works server-side.
 export function ConvexClientProvider({ children }: { children: ReactNode }) {
   return (
     <ConvexProviderWithClerk client={convex} useAuth={useAuth}>

@@ -7,7 +7,7 @@ export default {
   providers: [
     {
       domain: process.env.CLERK_JWT_ISSUER_DOMAIN!,
-      applicationID: "convex", // must match the "aud" of the Clerk "convex" JWT template
+      applicationID: "convex", // must match the token's "aud"; Clerk's Convex integration sets it to "convex"
     },
   ],
 } satisfies AuthConfig;

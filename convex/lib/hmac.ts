@@ -1,7 +1,7 @@
 /**
  * HMAC-SHA256 request signing, shared by both directions:
  *   Convex -> n8n   (we sign, n8n verifies)
- *   n8n -> Convex   (n8n signs, convex/http.ts verifies; phase 4)
+ *   n8n -> Convex   (n8n signs, convex/http.ts verifies)
  *
  * What is signed: `${timestamp}.${rawBody}`
  *   - timestamp: unix seconds, sent in X-LendLoop-Timestamp

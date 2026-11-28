@@ -81,7 +81,7 @@ export default defineSchema({
     .index("by_toolId_and_status_and_endDate", ["toolId", "status", "endDate"])
     .index("by_borrowerId", ["borrowerId"])
     .index("by_lenderId", ["lenderId"])
-    // Overdue scan (phase 4): status = approved AND endDate < today.
+    // Overdue scan: status = approved AND endDate < today.
     .index("by_status_and_endDate", ["status", "endDate"]),
 
   // Log of every automation call. Used for idempotent write-backs from n8n

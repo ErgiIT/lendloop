@@ -65,11 +65,18 @@ export const me = query({
 export const setRole = internalMutation({
   args: { email: v.string(), role: roleValidator },
   handler: async (ctx, { email, role }) => {
-    const user = await ctx.db
+    // Emails aren't guaranteed unique (two Clerk accounts can share one, and
+    // users without an email claim are stored with ""), so refuse to guess.
+    if (email.trim() === "") throw new ConvexError("Email is required.");
+    const matches = await ctx.db
       .query("users")
       .withIndex("by_email", (q) => q.eq("email", email))
-      .first();
-    if (!user) throw new ConvexError(`No user with email ${email}. Sign in once first.`);
+      .take(2);
+    if (matches.length === 0) throw new ConvexError(`No user with email ${email}. Sign in once first.`);
+    if (matches.length > 1) {
+      throw new ConvexError(`More than one user has email ${email}. Change the role from the dashboard instead.`);
+    }
+    const user = matches[0];
     await ctx.db.patch("users", user._id, { role });
     return `${user.name} is now ${role}`;
   },
