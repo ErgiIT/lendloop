@@ -40,3 +40,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# AI assistant tooling (Convex agent skills, local launch config)
+/.agents/
+/.claude/
+/skills-lock.json
+
+# client brief, kept out of the repo
+/Fluence_take_home_task.md
