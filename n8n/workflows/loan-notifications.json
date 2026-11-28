@@ -1,0 +1,222 @@
+{
+  "updatedAt": "2026-11-28T06:35:23.396Z",
+  "createdAt": "2026-11-28T06:35:23.396Z",
+  "id": "LendLoopNotify01",
+  "name": "LendLoop - Loan notifications",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000001",
+      "name": "Loan event webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "b7a1c0de-0001-4000-8000-0000000000aa",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000002",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Verify the HMAC signature from Convex before trusting anything in the body.\n// Signed string: `${timestamp}.${rawBody}` with HMAC-SHA256 and the shared secret.\nconst crypto = require('crypto');\n\nconst TOLERANCE_SECONDS = 5 * 60;\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET; // from n8n/.env, never stored in the workflow\nconst headers = $input.first().json.headers || {};\nconst timestamp = headers['x-lendloop-timestamp'];\nconst signature = headers['x-lendloop-signature'];\n\nconst reject = (reason) => [{ json: { valid: false, reason } }];\n\nif (!secret) return reject('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\nif (!timestamp || !signature) return reject('missing signature headers');\nif (!/^\\d+$/.test(timestamp)) return reject('bad timestamp');\n\n// Replay protection: an old captured request is useless after 5 minutes.\nconst now = Math.floor(Date.now() / 1000);\nif (Math.abs(now - Number(timestamp)) > TOLERANCE_SECONDS) {\n  return reject('timestamp outside the 5-minute window');\n}\n\n// Use the raw bytes exactly as sent. Re-serialising parsed JSON could\n// change spacing/escaping and break the signature.\nconst rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n\nconst expected = crypto\n  .createHmac('sha256', secret)\n  .update(`${timestamp}.${rawBody}`)\n  .digest('hex');\n\n// Constant-time compare (timingSafeEqual throws if lengths differ, so check first).\nconst a = Buffer.from(expected, 'utf8');\nconst b = Buffer.from(String(signature).toLowerCase(), 'utf8');\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  return reject('signature mismatch');\n}\n\nreturn [{ json: { valid: true, payload: JSON.parse(rawBody) } }];\n"
+      }
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000003",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b7a1c0de-0001-4000-8000-0000000000c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000004",
+      "name": "Build message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Turn the event into a human message. Uses only the fields Convex sent.\nreturn $input.all().map(({ json }) => {\n  const p = json.payload;\n  const tool = p.loan.toolName;\n  const dates = `${p.loan.startDate} to ${p.loan.endDate}`;\n  const who = p.otherParty.name;\n\n  const messages = {\n    'loan.requested': [`New request for your ${tool}`, `${who} would like to borrow your ${tool} (${dates}).`],\n    'loan.approved': [`Request approved: ${tool}`, `${who} approved your request for the ${tool} (${dates}).`],\n    'loan.declined': [`Request declined: ${tool}`, `${who} declined your request for the ${tool} (${dates}).`],\n    'loan.cancelled': [`Request cancelled: ${tool}`, `The request for the ${tool} (${dates}) was cancelled.`],\n    'loan.returned': [`Return confirmed: ${tool}`, `${who} marked the ${tool} as returned. Thanks for borrowing!`],\n  };\n  const [subject, text] = messages[p.event] ?? [`LendLoop update: ${tool}`, `${p.event} (${dates})`];\n\n  return {\n    json: {\n      eventId: p.eventId, // stable across Convex retries: use it to drop duplicates\n      to: p.recipient.email,\n      toName: p.recipient.name,\n      subject,\n      text: `Hi ${p.recipient.name},\\n\\n${text}\\n\\nLendLoop`,\n    },\n  };\n});\n"
+      }
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000005",
+      "name": "Send notification (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// MOCK delivery: logs the email instead of sending it.\n// In production replace this node with Gmail / SMTP / SendGrid; it has\n// \"Retry On Fail\" (3 tries) so a flaky provider doesn't lose the message.\nreturn $input.all().map(({ json }) => {\n  console.log(`[mock email] ${json.eventId} to=${json.to} subject=\"${json.subject}\"`);\n  return { json: { ...json, delivered: true, channel: 'mock-email', sentAt: new Date().toISOString() } };\n});\n"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000006",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"eventId\": $json.eventId } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "b7a1c0de-0001-4000-8000-000000000007",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\": false, \"error\": \"invalid signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Loan event webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Build message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build message": {
+      "main": [
+        [
+          {
+            "node": "Send notification (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification (mock)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoopErrors01"
+  },
+  "staticData": null,
+  "meta": null,
+  "nodeGroups": [],
+  "pinData": null,
+  "versionId": "826e9d1d-fcf5-4a2b-bcf7-1e613d9e2e3f",
+  "activeVersionId": "826e9d1d-fcf5-4a2b-bcf7-1e613d9e2e3f",
+  "versionCounter": 2,
+  "triggerCount": 1,
+  "sourceWorkflowId": null,
+  "tags": [],
+  "versionMetadata": {
+    "name": null,
+    "description": null
+  }
+}

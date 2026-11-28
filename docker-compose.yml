@@ -1,0 +1,42 @@
+# Local automation stack: n8n + a Cloudflare quick tunnel.
+#   docker compose up -d
+#   docker compose logs tunnel | grep trycloudflare   # public URL for Convex
+#
+# Secrets come from n8n/.env (git-ignored; copy n8n/.env.example).
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.49.8 # pinned: upgrading is a deliberate change
+    restart: unless-stopped
+    ports:
+      # Editor on this machine only (not the LAN). The tunnel reaches n8n over
+      # the Docker network, so it doesn't need this port.
+      - "127.0.0.1:5678:5678"
+    env_file:
+      - ./n8n/.env
+    environment:
+      - GENERIC_TIMEZONE=Europe/Tirane
+      - TZ=Europe/Tirane
+      # Code nodes may require('crypto') for HMAC; nothing else.
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      # Code nodes read the shared secret via $env.LENDLOOP_WEBHOOK_SECRET.
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      # console.log in Code nodes goes to `docker compose logs n8n` (our mock "send").
+      - CODE_ENABLE_STDOUT=true
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+    volumes:
+      - n8n_data:/home/node/.n8n # workflows, executions, credentials survive restarts
+      - ./n8n/workflows:/workflows # for `n8n import:workflow` / `export:workflow`
+
+  # Convex runs in the cloud and must reach this n8n. A quick tunnel gives a
+  # random https://*.trycloudflare.com URL with no account. It changes on every
+  # restart, so re-set N8N_WEBHOOK_URL in Convex after `docker compose up`.
+  tunnel:
+    image: cloudflare/cloudflared:2026.11.2
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://n8n:5678
+    depends_on:
+      - n8n
+
+volumes:
+  n8n_data:

@@ -1,0 +1,65 @@
+{
+  "updatedAt": "2026-11-28T06:50:02.786Z",
+  "createdAt": "2026-11-28T06:50:02.786Z",
+  "id": "LendLoopErrors01",
+  "name": "LendLoop - Error handler",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "e7707000-0005-4000-8000-000000000001",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "e7707000-0005-4000-8000-000000000002",
+      "name": "Log failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Runs whenever a LendLoop workflow execution fails (after its retries).\n// Logs one clear, greppable line:  docker compose logs n8n | grep \"automation error\"\n// Production: send this to Slack / PagerDuty / Sentry instead of stdout.\nconst { execution = {}, workflow = {}, trigger } = $input.first().json;\nconst error = execution.error || trigger?.error || {};\nconst line =\n  `[automation error] workflow=\"${workflow.name}\" ` +\n  `node=\"${execution.lastNodeExecuted || error.node?.name || 'unknown'}\" ` +\n  `error=\"${error.message || 'unknown error'}\" ` +\n  `execution=${execution.id || 'n/a'} mode=${execution.mode || 'n/a'}`;\nconsole.log(line);\nreturn [{ json: { logged: line, at: new Date().toISOString() } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Log failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": null,
+  "nodeGroups": [],
+  "pinData": null,
+  "versionId": "154978ae-1951-43d4-964c-c09720e9f60c",
+  "activeVersionId": "154978ae-1951-43d4-964c-c09720e9f60c",
+  "versionCounter": 1,
+  "triggerCount": 0,
+  "sourceWorkflowId": null,
+  "tags": [],
+  "versionMetadata": {
+    "name": null,
+    "description": null
+  }
+}
