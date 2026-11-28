@@ -175,8 +175,9 @@ cache, so Convex guidelines forbid it.
 the same date the mutations use. So does every badge and button that mirrors a
 rule ("Overdue", "Expired", hiding Approve). With the viewer's local date, a
 user east of UTC just after midnight would see a tool as "Overdue, still out"
-while the server still lets it be booked, or an Approve button the server then
-refuses. The user's local date is only used to pre-fill the date pickers.
+while the server still lets it be booked, and a user west of UTC late in the
+evening would see an Approve button the server then refuses. The user's local
+date is only used to pre-fill the date pickers.
 
 **Safe because:** it only affects what's *displayed*. Every rule that matters
 (can I request these dates?) runs in a mutation, which may read the clock.
@@ -516,7 +517,7 @@ overdue flow can be shown today. Internal = callable only with deploy access
 
 ## 32. Tests: Vitest + convex-test, under `convex/`
 
-**What:** `npm test` runs 89 tests in two layers:
+**What:** `npm test` runs 92 tests in two layers:
 - **Pure unit tests** (`convex/lib/*.test.ts`): HMAC sign/verify (tampered,
   stale, future, missing headers, bad timestamp, uppercase hex, and a
   cross-check against Node's `crypto`, which is what n8n uses), the pure

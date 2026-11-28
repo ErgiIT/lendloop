@@ -251,6 +251,31 @@ describe("time passing", () => {
     await alice.mutation(api.loans.decline, { loanId });
   });
 
+  test("a long-overdue loan's card shows its newest activity", async () => {
+    const { t, alice, bob, toolId, days } = await setup();
+    const loanId = await bob.mutation(api.loans.request, { toolId, startDate: days(1), endDate: days(2) });
+    await alice.mutation(api.loans.approve, { loanId });
+    // 60 days of reminders, inserted oldest first, as the daily runs would.
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    await t.run(async (ctx) => {
+      for (let i = 60; i >= 1; i--) {
+        await ctx.db.insert("automationEvents", {
+          loanId,
+          type: "overdue_reminder",
+          status: "sent",
+          idempotencyKey: `overdue:${loanId}:${days(-i)}`,
+          createdAt: now - i * DAY,
+        });
+      }
+    });
+    const [loan] = await bob.query(api.loans.myRequests, {});
+    expect(loan.activity).toHaveLength(5);
+    const newest = loan.activity.map((a) => a.at);
+    expect(newest[0]).toBe(now - DAY); // yesterday's reminder first
+    expect(newest).toEqual([...newest].sort((a, b) => b - a));
+  });
+
   test("a request covering only yesterday can't be made or approved (it would be overdue at once)", async () => {
     const { t, alice, bob, toolId, days } = await setup();
     await expect(

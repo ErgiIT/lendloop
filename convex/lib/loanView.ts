@@ -2,8 +2,9 @@ import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 
 const MAX_ACTIVITY = 5;
-// Rows read before sorting. A loan has at most 3 notification rows plus one
-// reminder row per overdue day, so this covers any realistic loan.
+// Newest rows read before sorting. A loan has at most 3 notification rows plus
+// one reminder row per overdue day; a retry moves a row's createdAt by seconds
+// or minutes, never past 50 newer rows.
 const ACTIVITY_WINDOW = 50;
 
 /** What each notification event looks like on the loan card. */
@@ -32,10 +33,11 @@ async function loanActivity(ctx: QueryCtx, loan: Doc<"loans">) {
   const events = await ctx.db
     .query("automationEvents")
     .withIndex("by_loanId", (q) => q.eq("loanId", loan._id))
+    .order("desc") // newest rows first, so a long-overdue loan shows recent ones
     .take(ACTIVITY_WINDOW);
-  // Sort on createdAt, not insertion order: createdAt moves when a retry
-  // upgrades a row, so a row inserted early can be the newest. Sorting before
-  // the cut means that row isn't dropped.
+  // Then sort on createdAt, not insertion order: createdAt moves when a retry
+  // upgrades a row, so a row inserted a little earlier can be the newest.
+  // Sorting before the cut means that row isn't dropped.
   return events
     .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, MAX_ACTIVITY)

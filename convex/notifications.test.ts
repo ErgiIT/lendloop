@@ -103,10 +103,15 @@ describe("notifications.send", () => {
     });
     expect(check).toEqual({ ok: true });
 
+    // The whole payload, so any extra field (an id, the borrower's email) fails.
     const payload = JSON.parse(rawBody);
-    expect(payload.eventId).toBe(`notify:${loanId}:loan.requested`);
-    expect(payload.recipient).toEqual({ name: "Alice", email: "alice@example.test" });
-    expect(payload.otherParty).toEqual({ name: "Bob" }); // name only, never the borrower's email
+    expect(payload).toEqual({
+      eventId: `notify:${loanId}:loan.requested`,
+      event: "loan.requested",
+      loan: { toolName: "Ladder", startDate: "2026-12-01", endDate: "2026-12-03" },
+      recipient: { name: "Alice", email: "alice@example.test" },
+      otherParty: { name: "Bob" }, // name only, never the borrower's email
+    });
 
     const [row] = await events();
     expect(row).toMatchObject({ status: "sent", idempotencyKey: payload.eventId });
@@ -134,6 +139,32 @@ describe("notifications.send", () => {
     const rows = await events();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: "sent", detail: "loan.requested -> lender: delivered on attempt 2" });
+  });
+
+  test("a 429 is retried", async () => {
+    const { t, send, events } = await setup();
+    const fetch = stubFetch(429, 200);
+    await send();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [row] = await events();
+    expect(row.status).toBe("sent");
+  });
+
+  test("a network error is retried", async () => {
+    const { t, send, events } = await setup();
+    const fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    await send();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [row] = await events();
+    expect(row.status).toBe("sent");
   });
 
   test("gives up after 3 attempts", async () => {
