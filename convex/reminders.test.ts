@@ -5,7 +5,7 @@ import { internal } from "./_generated/api";
 import schema from "./schema";
 import { signRequest } from "./lib/hmac";
 import { addDays, toDateString } from "./lib/loanRules";
-import { reminderKey } from "./reminders";
+import { MAX_OVERDUE_PER_RUN, reminderKey } from "./reminders";
 
 // Overdue reminders: the n8n -> Convex half. Covers the idempotent write-back
 // and the HMAC check on the two HTTP endpoints.
@@ -76,7 +76,8 @@ async function signedHeaders(rawBody: string) {
 describe("overdueLoans", () => {
   test("returns approved loans past their end date with only the fields a reminder needs", async () => {
     const { t, today, loanId } = await setupOverdue(2);
-    const loans = await t.query(internal.reminders.overdueLoans, { today });
+    const { loans, hasMore } = await t.query(internal.reminders.overdueLoans, { today });
+    expect(hasMore).toBe(false);
     expect(loans).toEqual([
       {
         loanId,
@@ -91,16 +92,37 @@ describe("overdueLoans", () => {
 
   test("a loan ending today is not overdue", async () => {
     const { t, today } = await setupOverdue(0);
-    expect(await t.query(internal.reminders.overdueLoans, { today })).toEqual([]);
+    expect((await t.query(internal.reminders.overdueLoans, { today })).loans).toEqual([]);
   });
 
   test("skips loans already reminded successfully today, but retries failed ones", async () => {
     const { t, today, loanId } = await setupOverdue();
     await t.mutation(internal.reminders.recordReminder, { loanId, date: today, status: "failed" });
-    expect(await t.query(internal.reminders.overdueLoans, { today })).toHaveLength(1);
+    expect((await t.query(internal.reminders.overdueLoans, { today })).loans).toHaveLength(1);
 
     await t.mutation(internal.reminders.recordReminder, { loanId, date: today, status: "sent" });
-    expect(await t.query(internal.reminders.overdueLoans, { today })).toHaveLength(0);
+    expect((await t.query(internal.reminders.overdueLoans, { today })).loans).toHaveLength(0);
+  });
+
+  test("past the per-run cap: reminded loans are skipped before the cap, so a re-run gets the rest", async () => {
+    const { t, today, loanId } = await setupOverdue();
+    // MAX_OVERDUE_PER_RUN more overdue loans on the same tool, so there is one more than a run returns.
+    await t.run(async (ctx) => {
+      const { toolId, lenderId, borrowerId, startDate, endDate } = (await ctx.db.get("loans", loanId))!;
+      const copy = { toolId, lenderId, borrowerId, startDate, endDate, status: "approved" as const, createdAt: 0, updatedAt: 0 };
+      for (let i = 0; i < MAX_OVERDUE_PER_RUN; i++) await ctx.db.insert("loans", copy);
+    });
+
+    const firstRun = await t.query(internal.reminders.overdueLoans, { today });
+    expect(firstRun.loans).toHaveLength(MAX_OVERDUE_PER_RUN);
+    expect(firstRun.hasMore).toBe(true);
+
+    for (const loan of firstRun.loans) {
+      await t.mutation(internal.reminders.recordReminder, { loanId: loan.loanId, date: today, status: "sent" });
+    }
+    const secondRun = await t.query(internal.reminders.overdueLoans, { today });
+    expect(secondRun.loans).toHaveLength(1);
+    expect(secondRun.hasMore).toBe(false);
   });
 });
 
@@ -153,6 +175,7 @@ describe("HTTP endpoints (HMAC)", () => {
     expect(signed.status).toBe(200);
     const body = await signed.json();
     expect(body.today).toBe(today);
+    expect(body.hasMore).toBe(false);
     expect(body.loans.map((l: { loanId: string }) => l.loanId)).toEqual([loanId]);
   });
 

@@ -4,7 +4,9 @@
 # 1. Exports from the running container (one file per workflow).
 # 2. Strips "shared" (instance-specific project/owner info, may contain your
 #    name/email) - it isn't needed to import.
-# 3. Fails if the shared secret appears anywhere in the exported files.
+# 3. Clears "staticData": runtime state such as the notification workflow's
+#    seen-eventId list (dedupe), not part of the workflow's design.
+# 4. Fails if the shared secret appears anywhere in the exported files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,6 +17,7 @@ for f in n8n/workflows/*.json; do
     const fs = require("fs"); const f = process.argv[1];
     const w = JSON.parse(fs.readFileSync(f, "utf8"));
     delete w.shared;
+    w.staticData = null;
     fs.writeFileSync(f, JSON.stringify(w, null, 2) + "\n");
   ' "$f"
 done

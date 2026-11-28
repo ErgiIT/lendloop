@@ -96,7 +96,7 @@
         -100
       ],
       "parameters": {
-        "jsCode": "// MOCK delivery: logs the email instead of sending it.\n// In production replace this node with Gmail / SMTP / SendGrid; it has\n// \"Retry On Fail\" (3 tries) so a flaky provider doesn't lose the message.\nreturn $input.all().map(({ json }) => {\n  console.log(`[mock email] ${json.eventId} to=${json.to} subject=\"${json.subject}\"`);\n  return { json: { ...json, delivered: true, channel: 'mock-email', sentAt: new Date().toISOString() } };\n});\n"
+        "jsCode": "// MOCK delivery: logs the email instead of sending it.\n// In production replace this with Gmail / SMTP / SendGrid. \"Retry On Fail\"\n// (3 tries) is safe here: a webhook run carries exactly one event.\n//\n// Dedupe on eventId: Convex retries when it doesn't get our 200 (e.g. the\n// response was lost), and a captured request can be replayed inside the\n// 5-minute signature window. Either way the eventId is the same, so a repeat\n// is answered 200 without sending again. Seen ids live in the workflow's\n// static data (kept by n8n for active workflows) and expire after 7 days.\nconst KEEP_MS = 7 * 24 * 60 * 60 * 1000;\nconst seen = $getWorkflowStaticData('global');\nseen.sentEventIds ??= {};\nconst now = Date.now();\nfor (const [id, at] of Object.entries(seen.sentEventIds)) {\n  if (now - at > KEEP_MS) delete seen.sentEventIds[id];\n}\n\nreturn $input.all().map(({ json }) => {\n  if (seen.sentEventIds[json.eventId]) {\n    console.log(`[dedupe] ${json.eventId} already sent; not sending again`);\n    return { json: { ...json, delivered: false, duplicate: true } };\n  }\n  console.log(`[mock email] ${json.eventId} to=${json.to} subject=\"${json.subject}\"`);\n  seen.sentEventIds[json.eventId] = now;\n  return { json: { ...json, delivered: true, channel: 'mock-email', sentAt: new Date(now).toISOString() } };\n});\n"
       },
       "retryOnFail": true,
       "maxTries": 3,
@@ -135,6 +135,19 @@
           "responseCode": 401
         }
       }
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'Rejected loan event: ' + $('Verify signature').first().json.reason }}"
+      },
+      "id": "b7a1c0de-0001-4000-8000-000000000008",
+      "name": "Fail run (rejected)",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        880,
+        120
+      ]
     }
   ],
   "connections": {
@@ -199,6 +212,17 @@
           }
         ]
       ]
+    },
+    "Respond 401": {
+      "main": [
+        [
+          {
+            "node": "Fail run (rejected)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
@@ -209,9 +233,9 @@
   "meta": null,
   "nodeGroups": [],
   "pinData": null,
-  "versionId": "826e9d1d-fcf5-4a2b-bcf7-1e613d9e2e3f",
-  "activeVersionId": "826e9d1d-fcf5-4a2b-bcf7-1e613d9e2e3f",
-  "versionCounter": 2,
+  "versionId": "e4571aef-fa2d-4330-bd41-52dfa0df5075",
+  "activeVersionId": "e4571aef-fa2d-4330-bd41-52dfa0df5075",
+  "versionCounter": 3,
   "triggerCount": 1,
   "sourceWorkflowId": null,
   "tags": [],

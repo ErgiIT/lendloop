@@ -17,7 +17,7 @@
  */
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
-import type { Doc, Id } from "./_generated/dataModel";
+import type { Id } from "./_generated/dataModel";
 import {
   env,
   internalAction,
@@ -63,22 +63,18 @@ export async function notifyLoanEvent(
   });
 }
 
-/** The loan status each event moves the loan to ("new status" in the payload). */
-const STATUS_AFTER: Record<LoanEvent, Doc<"loans">["status"]> = {
-  "loan.requested": "pending",
-  "loan.approved": "approved",
-  "loan.declined": "declined",
-  "loan.cancelled": "cancelled",
-  "loan.returned": "returned",
-};
-
 function eventIdFor(loanId: Id<"loans">, event: LoanEvent) {
   return `notify:${loanId}:${event}`;
 }
 
 /**
- * The webhook body. Only what a notification needs: who to tell, which tool,
- * which dates. No user ids, no tool description, no other party's email.
+ * The webhook body: exactly the fields the n8n message uses, nothing else.
+ *   eventId    dedupe key (stable across retries)
+ *   event      which message to send (it also implies the new status)
+ *   loan       tool name and dates, for the message text
+ *   recipient  who to send it to (name + email)
+ *   otherParty the other person's NAME only, never their email
+ * No user ids, no loan id beyond the one inside eventId, no tool description.
  */
 export const buildPayload = internalQuery({
   args: { loanId: v.id("loans"), event: loanEventValidator, recipient: recipientValidator },
@@ -97,16 +93,8 @@ export const buildPayload = internalQuery({
     return {
       eventId: eventIdFor(loanId, event),
       event,
-      loan: {
-        id: loanId,
-        toolName: tool.name,
-        startDate: loan.startDate,
-        endDate: loan.endDate,
-        // From the event, not the live row: a retry minutes later must still
-        // describe this event even if the loan has moved on since.
-        status: STATUS_AFTER[event],
-      },
-      recipient: { role: recipient, name: to.name, email: to.email },
+      loan: { toolName: tool.name, startDate: loan.startDate, endDate: loan.endDate },
+      recipient: { name: to.name, email: to.email },
       otherParty: { name: other.name },
     };
   },

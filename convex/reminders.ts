@@ -20,23 +20,38 @@ export function reminderKey(loanId: Id<"loans">, date: string) {
   return `overdue:${loanId}:${date}`;
 }
 
-const MAX_OVERDUE_PER_RUN = 100;
+export const MAX_OVERDUE_PER_RUN = 100;
+// Upper bound on rows read per call, so a huge backlog can't blow the query limits.
+const MAX_SCANNED = 1000;
 
 /**
  * Approved loans whose end date is before `today`, minus the ones already
  * reminded successfully today (so re-running the workflow doesn't re-send).
- * Returns only what the reminder needs.
+ *
+ * Already-reminded loans are skipped BEFORE the per-run cap is applied, so a
+ * second run the same day picks up the next batch instead of an empty list.
+ * `hasMore` tells n8n there are more loans than one run returns.
+ *
+ * Each loan carries what the reminder text uses: tool, due date, days overdue,
+ * the borrower's name and email, and the lender's name (who to return it to).
  */
 export const overdueLoans = internalQuery({
   args: { today: v.string() },
   handler: async (ctx, { today }) => {
-    const loans = await ctx.db
+    const candidates = ctx.db
       .query("loans")
-      .withIndex("by_status_and_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
-      .take(MAX_OVERDUE_PER_RUN);
+      .withIndex("by_status_and_endDate", (q) => q.eq("status", "approved").lt("endDate", today));
 
-    const result = [];
-    for (const loan of loans) {
+    const loans = [];
+    let scanned = 0;
+    let hasMore = false;
+    for await (const loan of candidates) {
+      if (loans.length === MAX_OVERDUE_PER_RUN || scanned === MAX_SCANNED) {
+        hasMore = true;
+        break;
+      }
+      scanned++;
+
       const already = await ctx.db
         .query("automationEvents")
         .withIndex("by_idempotencyKey", (q) => q.eq("idempotencyKey", reminderKey(loan._id, today)))
@@ -50,7 +65,7 @@ export const overdueLoans = internalQuery({
       ]);
       if (!borrower) continue;
 
-      result.push({
+      loans.push({
         loanId: loan._id,
         toolName: tool?.name ?? "a tool",
         endDate: loan.endDate,
@@ -59,7 +74,7 @@ export const overdueLoans = internalQuery({
         lenderName: lender?.name ?? "the lender",
       });
     }
-    return result;
+    return { loans, hasMore };
   },
 });
 

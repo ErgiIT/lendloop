@@ -38,8 +38,8 @@
       "parameters": {}
     },
     {
-      "id": "c0ffee00-0004-4000-8000-000000000002",
-      "name": "Sign request",
+      "id": "c0ffee00-0004-4000-8000-000000000003",
+      "name": "GET overdue loans",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -47,39 +47,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Sign the GET exactly like Convex expects: HMAC-SHA256(secret, `${timestamp}.${body}`).\n// A GET has no body, so the signed string is `${timestamp}.`.\n// The HTTP node's retries reuse these headers; 3 tries x 5 s stays well inside\n// Convex's 5-minute window.\nconst crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET; // from n8n/.env, never stored in the workflow\nif (!secret) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\n\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = crypto.createHmac('sha256', secret).update(`${timestamp}.`).digest('hex');\nreturn [{ json: { timestamp, signature } }];\n"
-      }
-    },
-    {
-      "id": "c0ffee00-0004-4000-8000-000000000003",
-      "name": "GET overdue loans",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        440,
-        0
-      ],
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000,
-      "parameters": {
-        "url": "={{ $env.LENDLOOP_CONVEX_SITE_URL }}/overdue-loans",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-LendLoop-Timestamp",
-              "value": "={{ $json.timestamp }}"
-            },
-            {
-              "name": "X-LendLoop-Signature",
-              "value": "={{ $json.signature }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 10000
-        }
+        "jsCode": "// Ask Convex which loans are overdue and not yet reminded today.\n// Convex answers { today, loans: [...], hasMore }.\nconst crypto = require('crypto');\nconst SECRET = $env.LENDLOOP_WEBHOOK_SECRET; // from n8n/.env, never stored in the workflow\nif (!SECRET) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\nconst WAITS_MS = [2000, 5000]; // before attempt 2 and attempt 3\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n// Signed call to Convex. Signature: HMAC-SHA256(secret, `${timestamp}.${rawBody}`),\n// re-signed on every attempt so a retry never carries a stale timestamp.\n// Retries only what can succeed next time: no response, 429 or 5xx (3 attempts).\n// Any other 4xx (bad signature, bad input) fails at once: repeating it won't help.\nconst callConvex = async (method, path, rawBody = '') => {\n  for (let attempt = 1; ; attempt++) {\n    const timestamp = String(Math.floor(Date.now() / 1000));\n    const signature = crypto.createHmac('sha256', SECRET).update(`${timestamp}.${rawBody}`).digest('hex');\n    let status, body, problem;\n    try {\n      const res = await this.helpers.httpRequest({\n        method,\n        url: `${$env.LENDLOOP_CONVEX_SITE_URL}${path}`,\n        headers: {\n          'Content-Type': 'application/json',\n          'X-LendLoop-Timestamp': timestamp,\n          'X-LendLoop-Signature': signature,\n        },\n        ...(rawBody ? { body: rawBody } : {}),\n        timeout: 10000,\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true, // we decide what to retry, not n8n\n      });\n      status = res.statusCode;\n      body = typeof res.body === 'string' && res.body ? JSON.parse(res.body) : res.body;\n    } catch (err) {\n      problem = `no response (${err.message})`;\n    }\n    if (status >= 200 && status < 300) return body;\n\n    const retryable = problem !== undefined || status === 429 || status >= 500;\n    problem = problem ?? `HTTP ${status} ${JSON.stringify(body)}`;\n    if (!retryable || attempt > WAITS_MS.length) {\n      throw new Error(`${method} ${path} failed after ${attempt} attempt(s): ${problem}`);\n    }\n    console.warn(`[convex] ${method} ${path} attempt ${attempt} failed: ${problem}; retrying`);\n    await sleep(WAITS_MS[attempt - 1]);\n  }\n};\n\nreturn [{ json: await callConvex('GET', '/overdue-loans') }];\n"
       }
     },
     {
@@ -88,11 +56,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        660,
+        440,
         0
       ],
       "parameters": {
-        "jsCode": "// Convex answers { today, loans: [...] }. One n8n item per loan, each\n// carrying `today` so the write-back uses the same date Convex used.\nconst { today, loans } = $input.first().json;\nconsole.log(`[overdue] ${loans.length} overdue loan(s) for ${today}`);\nreturn loans.map((loan) => ({ json: { ...loan, today } }));\n"
+        "jsCode": "// One n8n item per loan, each carrying `today` so the write-back uses the\n// same date Convex used for the idempotency key.\nconst { today, loans, hasMore } = $input.first().json;\nconsole.log(`[overdue] ${loans.length} overdue loan(s) for ${today}`);\nif (hasMore) {\n  // Convex caps one run; reminded loans are skipped before the cap, so\n  // running the workflow again today sends the next batch.\n  console.warn(`[overdue] more overdue loans than one run handles; run again to send the rest`);\n}\nreturn loans.map((loan) => ({ json: { ...loan, today } }));\n"
       }
     },
     {
@@ -101,67 +69,26 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        880,
+        660,
         0
       ],
       "parameters": {
-        "jsCode": "// MOCK delivery: logs the reminder instead of emailing it.\n// To show the failure path, addresses ending in \".invalid\" are \"rejected by\n// the provider\". The node retries (3 tries), then continues with an error item\n// so ONE bad address doesn't stop the reminders for everyone else.\nconst loan = $json;\nif (loan.borrower.email.endsWith('.invalid')) {\n  throw new Error('mail provider rejected the address');\n}\nconsole.log(\n  `[mock email] overdue:${loan.loanId}:${loan.today} to=${loan.borrower.email} ` +\n  `subject=\"Reminder: please return the ${loan.toolName}\" (${loan.daysOverdue} day(s) overdue)`\n);\nreturn { json: { delivered: true } };\n",
-        "mode": "runOnceForEachItem"
+        "mode": "runOnceForEachItem",
+        "jsCode": "// MOCK delivery: logs the reminder instead of emailing it.\n//\n// Retries happen HERE, per loan. n8n's node-level \"Retry On Fail\" can't be\n// used: in per-item mode with \"continue on error\" it never fires, and without\n// it a retry re-runs every item and re-sends to borrowers who already got theirs.\n//\n// Mock failures, to show both paths:\n//   address ends in \".invalid\" -> permanent (provider rejects it), not retried\n//   address ends in \".flaky\"   -> transient, fails the first attempt only\n// A loan that still fails comes out as { error } and is written back as\n// \"failed\"; the other loans carry on.\nconst loan = $json;\nconst WAITS_MS = [1000, 3000]; // before attempt 2 and attempt 3\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nconst subject = `Reminder: please return the ${loan.toolName}`;\nconst text =\n  `Hi ${loan.borrower.name},\\n\\n` +\n  `The ${loan.toolName} you borrowed from ${loan.lenderName} was due back on ${loan.endDate} ` +\n  `(${loan.daysOverdue} day(s) ago). Please return it, or let ${loan.lenderName} know when you can.\\n\\n` +\n  `LendLoop`;\n\nconst sendEmail = async (attempt) => {\n  const to = loan.borrower.email;\n  if (to.endsWith('.invalid')) {\n    throw Object.assign(new Error('mail provider rejected the address'), { permanent: true });\n  }\n  if (to.endsWith('.flaky') && attempt === 1) throw new Error('mail provider timed out');\n  console.log(`[mock email] overdue:${loan.loanId}:${loan.today} to=${to} subject=\"${subject}\" attempt=${attempt}`);\n};\n\nfor (let attempt = 1; ; attempt++) {\n  try {\n    await sendEmail(attempt);\n    return { json: { delivered: true, attempts: attempt, subject, text } };\n  } catch (err) {\n    if (err.permanent || attempt > WAITS_MS.length) {\n      return { json: { delivered: false, attempts: attempt, error: err.message } };\n    }\n    console.warn(`[mock email] overdue:${loan.loanId}:${loan.today} attempt ${attempt} failed: ${err.message}; retrying`);\n    await sleep(WAITS_MS[attempt - 1]);\n  }\n}\n"
       },
-      "onError": "continueRegularOutput",
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 2000
-    },
-    {
-      "id": "c0ffee00-0004-4000-8000-000000000006",
-      "name": "Sign write-back",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        1100,
-        0
-      ],
-      "parameters": {
-        "jsCode": "// Build and sign the write-back for this loan.\n// `$('One item per loan').item` is the loan this item came from (n8n tracks\n// which input produced which output, even through the error branch).\nconst crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\n\nconst loan = $('One item per loan').item.json;\nconst error = $json.error; // set by \"Send reminder\" when it failed\nconst body = {\n  loanId: loan.loanId,\n  date: loan.today, // idempotency key on the Convex side: overdue:{loanId}:{date}\n  status: error ? 'failed' : 'sent',\n  // No email address here: Convex already knows who the borrower is.\n  detail: error\n    ? `reminder failed: ${String(typeof error === 'string' ? error : error.message || 'unknown error').replace(/ \\[line \\d+\\]$/, '')}`\n    : `reminder sent (${loan.daysOverdue} day(s) overdue)`,\n};\n\n// Sign the exact string we send. The HTTP node posts it as a raw body.\nconst rawBody = JSON.stringify(body);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\nreturn { json: { loanId: loan.loanId, status: body.status, rawBody, timestamp, signature } };\n",
-        "mode": "runOnceForEachItem"
-      }
+      "onError": "continueRegularOutput"
     },
     {
       "id": "c0ffee00-0004-4000-8000-000000000007",
       "name": "POST reminder status",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
-        1320,
+        880,
         0
       ],
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000,
       "parameters": {
-        "method": "POST",
-        "url": "={{ $env.LENDLOOP_CONVEX_SITE_URL }}/reminder-status",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-LendLoop-Timestamp",
-              "value": "={{ $json.timestamp }}"
-            },
-            {
-              "name": "X-LendLoop-Signature",
-              "value": "={{ $json.signature }}"
-            }
-          ]
-        },
-        "sendBody": true,
-        "contentType": "raw",
-        "rawContentType": "application/json",
-        "body": "={{ $json.rawBody }}",
-        "options": {
-          "timeout": 10000
-        }
+        "jsCode": "// Report each reminder back to Convex. Idempotent on the Convex side\n// (overdue:{loanId}:{date}), so a retry or a re-run never makes a second row.\n// Every loan is reported even if one fails; if any failed, the node fails at\n// the end so the run shows as failed and the error workflow fires.\nconst crypto = require('crypto');\nconst SECRET = $env.LENDLOOP_WEBHOOK_SECRET; // from n8n/.env, never stored in the workflow\nif (!SECRET) throw new Error('LENDLOOP_WEBHOOK_SECRET is not set in n8n');\nconst WAITS_MS = [2000, 5000]; // before attempt 2 and attempt 3\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n// Signed call to Convex. Signature: HMAC-SHA256(secret, `${timestamp}.${rawBody}`),\n// re-signed on every attempt so a retry never carries a stale timestamp.\n// Retries only what can succeed next time: no response, 429 or 5xx (3 attempts).\n// Any other 4xx (bad signature, bad input) fails at once: repeating it won't help.\nconst callConvex = async (method, path, rawBody = '') => {\n  for (let attempt = 1; ; attempt++) {\n    const timestamp = String(Math.floor(Date.now() / 1000));\n    const signature = crypto.createHmac('sha256', SECRET).update(`${timestamp}.${rawBody}`).digest('hex');\n    let status, body, problem;\n    try {\n      const res = await this.helpers.httpRequest({\n        method,\n        url: `${$env.LENDLOOP_CONVEX_SITE_URL}${path}`,\n        headers: {\n          'Content-Type': 'application/json',\n          'X-LendLoop-Timestamp': timestamp,\n          'X-LendLoop-Signature': signature,\n        },\n        ...(rawBody ? { body: rawBody } : {}),\n        timeout: 10000,\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true, // we decide what to retry, not n8n\n      });\n      status = res.statusCode;\n      body = typeof res.body === 'string' && res.body ? JSON.parse(res.body) : res.body;\n    } catch (err) {\n      problem = `no response (${err.message})`;\n    }\n    if (status >= 200 && status < 300) return body;\n\n    const retryable = problem !== undefined || status === 429 || status >= 500;\n    problem = problem ?? `HTTP ${status} ${JSON.stringify(body)}`;\n    if (!retryable || attempt > WAITS_MS.length) {\n      throw new Error(`${method} ${path} failed after ${attempt} attempt(s): ${problem}`);\n    }\n    console.warn(`[convex] ${method} ${path} attempt ${attempt} failed: ${problem}; retrying`);\n    await sleep(WAITS_MS[attempt - 1]);\n  }\n};\n\nconst results = [];\nconst failures = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const loan = $('One item per loan').itemMatching(i).json; // the loan this item came from\n  const error = items[i].json.error; // set by \"Send reminder\" when it failed\n  const body = {\n    loanId: loan.loanId,\n    date: loan.today,\n    status: error ? 'failed' : 'sent',\n    // No email address here: Convex already knows who the borrower is.\n    detail: error\n      ? `reminder failed: ${String(typeof error === 'string' ? error : error.message || 'unknown error').replace(/ \\[line \\d+\\]$/, '')}`\n      : `reminder sent (${loan.daysOverdue} day(s) overdue)`,\n  };\n  try {\n    const res = await callConvex('POST', '/reminder-status', JSON.stringify(body));\n    results.push({ json: { loanId: loan.loanId, status: body.status, result: res.result }, pairedItem: i });\n  } catch (err) {\n    failures.push(`${loan.loanId}: ${err.message}`);\n  }\n}\nif (failures.length) {\n  throw new Error(`${failures.length} of ${items.length} write-back(s) failed: ${failures.join('; ')}`);\n}\nreturn results;\n"
       }
     }
   ],
@@ -170,7 +97,7 @@
       "main": [
         [
           {
-            "node": "Sign request",
+            "node": "GET overdue loans",
             "type": "main",
             "index": 0
           }
@@ -178,17 +105,6 @@
       ]
     },
     "Run now (manual)": {
-      "main": [
-        [
-          {
-            "node": "Sign request",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign request": {
       "main": [
         [
           {
@@ -225,17 +141,6 @@
       "main": [
         [
           {
-            "node": "Sign write-back",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign write-back": {
-      "main": [
-        [
-          {
             "node": "POST reminder status",
             "type": "main",
             "index": 0
@@ -249,22 +154,13 @@
     "errorWorkflow": "LendLoopErrors01",
     "timezone": "Europe/Tirane"
   },
-  "staticData": {
-    "node:Every day at 09:00": {
-      "recurrenceRules": [
-        null
-      ],
-      "recurrenceRuleSignatures": [
-        null
-      ]
-    }
-  },
+  "staticData": null,
   "meta": null,
   "nodeGroups": [],
   "pinData": null,
-  "versionId": "5288b928-da07-4b1b-94b4-31ed55b6fc42",
-  "activeVersionId": "5288b928-da07-4b1b-94b4-31ed55b6fc42",
-  "versionCounter": 4,
+  "versionId": "f8e9cd8c-f3f9-4f1e-ac02-2ed8f1f549bd",
+  "activeVersionId": "f8e9cd8c-f3f9-4f1e-ac02-2ed8f1f549bd",
+  "versionCounter": 5,
   "triggerCount": 1,
   "sourceWorkflowId": null,
   "tags": [],

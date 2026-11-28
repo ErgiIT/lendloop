@@ -57,8 +57,8 @@ http.route({
     // "today" in UTC (see DECISIONS #4). n8n echoes it back in the write-back,
     // so both sides agree on the date in the idempotency key.
     const today = toDateString(Date.now());
-    const loans = await ctx.runQuery(internal.reminders.overdueLoans, { today });
-    return json({ today, loans });
+    const { loans, hasMore } = await ctx.runQuery(internal.reminders.overdueLoans, { today });
+    return json({ today, loans, hasMore });
   }),
 });
 
