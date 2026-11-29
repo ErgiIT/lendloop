@@ -12,7 +12,7 @@ export const metadata: Metadata = {
   description: "Borrow what you need. Lend what you don't.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" className={`${geistSans.variable} h-full antialiased`}>
       <body className="min-h-full bg-stone-50 text-stone-900">

@@ -164,6 +164,9 @@ a Convex account.
    ```bash
    npx convex env set CLERK_JWT_ISSUER_DOMAIN https://xxx.clerk.accounts.dev
    ```
+   On a new project the first push stops with an error that
+   `CLERK_JWT_ISSUER_DOMAIN` is not set. That is expected: leave `convex dev`
+   running, set the variable, and the push carries on by itself.
 
 4. **Run the app**
    ```bash
